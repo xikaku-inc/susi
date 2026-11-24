@@ -1122,13 +1122,14 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
     <div id="adminReleasesSection" style="margin-top:32px;">
         <h2 style="font-size:16px;font-weight:600;margin-bottom:16px;">Software Releases</h2>
         <div class="toolbar">
-            <input type="search" id="releaseSearch" placeholder="Search releases..." autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" oninput="renderReleases()">
+            <input type="search" id="releaseSearch" placeholder="Search releases..." autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" oninput="goReleasesPage(0)">
             <div class="spacer"></div>
             <button id="btnUploadRelease" onclick="showUploadReleaseModal()">+ Upload Release</button>
         </div>
         <div class="card" id="releasesCard">
             <div id="releasesContainer" style="padding:16px;color:var(--text2);font-size:13px;">Loading...</div>
         </div>
+        <div id="releasesPager" class="pager" style="margin:12px 0 20px;"></div>
     </div>
 </div><!-- /page-releases -->
 
@@ -1202,6 +1203,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
             </tbody>
         </table>
     </div>
+    <div id="licensesPager" class="pager" style="margin:12px 0 20px;"></div>
     </div><!-- /licenseListSection -->
 
     <!-- Detail panel (routed: #/licenses/{key} replaces the list view) -->
@@ -3942,12 +3944,14 @@ function renderTable() {
                l.features.some(f => f.toLowerCase().includes(search));
     });
 
+    licensesPage = clampPage(licensesPage, filtered.length);
+    renderPager('licensesPager', licensesPage, filtered.length, 'goLicensesPage');
     if (filtered.length === 0) {
         tbody.innerHTML = '<tr><td colspan="7" class="empty-state"><p>No licenses found</p><button onclick="showCreateModal()">Create your first license</button></td></tr>';
         return;
     }
 
-    tbody.innerHTML = filtered.map(l => {
+    tbody.innerHTML = filtered.slice(licensesPage * PAGE_SIZE, (licensesPage + 1) * PAGE_SIZE).map(l => {
         const status = getStatus(l);
         const features = l.features.map(f => '<span class="feature-tag">' + esc(f) + '</span>').join(' ');
         return '<tr style="cursor:pointer" onclick="location.hash=\'#/licenses/' + encodeURIComponent(l.license_key) + '\'">' +
@@ -3962,7 +3966,14 @@ function renderTable() {
     }).join('');
 }
 
-document.getElementById('searchInput').addEventListener('input', renderTable);
+let licensesPage = 0;
+
+function goLicensesPage(p) {
+    licensesPage = p;
+    renderTable();
+}
+
+document.getElementById('searchInput').addEventListener('input', () => goLicensesPage(0));
 
 function esc(s) {
     const d = document.createElement('div');
@@ -5547,15 +5558,25 @@ function renderMarkdown(text) {
         .replace(/\n/g, '<br>');
 }
 
+let releasesPage = 0;
+
+function goReleasesPage(p) {
+    releasesPage = p;
+    renderReleases();
+}
+
 function renderReleases() {
     const container = document.getElementById('releasesContainer');
+    const q = (document.getElementById('releaseSearch').value || '').trim().toLowerCase();
+    const filtered = q ? releases.filter(r =>
+        (r.tag + ' ' + (r.name || '') + ' ' + (r.product || '')).toLowerCase().includes(q)) : releases;
+    releasesPage = clampPage(releasesPage, filtered.length);
+    renderPager('releasesPager', releasesPage, filtered.length, 'goReleasesPage');
     if (releases.length === 0) {
         container.innerHTML = '<span style="color:var(--text2);">No releases uploaded yet</span>';
         return;
     }
-    const q = (document.getElementById('releaseSearch').value || '').trim().toLowerCase();
-    const shown = q ? releases.filter(r =>
-        (r.tag + ' ' + (r.name || '') + ' ' + (r.product || '')).toLowerCase().includes(q)) : releases;
+    const shown = filtered.slice(releasesPage * PAGE_SIZE, (releasesPage + 1) * PAGE_SIZE);
     if (shown.length === 0) {
         container.innerHTML = '<span style="color:var(--text2);">No matching releases.</span>';
         return;
