@@ -18,7 +18,7 @@ clap = { version = "4", features = ["derive", "env"] }
 tokio = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "set-header", "normalize-path"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -56,6 +56,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 
 [dev-dependencies]
+tungstenite = "0.28"
 susi_client = { path = "../susi_client" }
 susi_core = { path = "../susi_core" }
 reqwest = { workspace = true }

@@ -8033,3 +8033,279 @@ fn test_list_workspaces_reports_role() {
     assert_eq!(user_roles[&own_ws], "member");
     assert!(!user_roles.contains_key(&other_ws), "non-member must not see other ws");
 }
+
+// ---------------------------------------------------------------------------
+// MCP relay: OAuth for MCP clients, hub tunnel, /mcp forwarding
+// ---------------------------------------------------------------------------
+
+mod mcp_relay {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::Message;
+
+    const REDIRECT: &str = "http://localhost:9/cb";
+    const VERIFIER: &str = "test-verifier-0123456789-0123456789-0123456789";
+
+    fn challenge() -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes()))
+    }
+
+    fn register(server: &TestServer) -> String {
+        let resp = server
+            .http()
+            .post(format!("{}/oauth/register", server.url))
+            .json(&json!({"client_name": "Test <Client>", "redirect_uris": [REDIRECT]}))
+            .send()
+            .expect("register");
+        assert_eq!(resp.status(), 201);
+        resp.json::<Value>().expect("register json")["client_id"].as_str().expect("client_id").to_string()
+    }
+
+    /// Approve as the session owner and return the authorization code.
+    fn approve(server: &TestServer, jwt: &str, client_id: &str) -> String {
+        let resp = server
+            .http()
+            .post(format!("{}/oauth/approve", server.api_url))
+            .bearer_auth(jwt)
+            .json(&json!({"client_id": client_id, "redirect_uri": REDIRECT,
+                          "code_challenge": challenge(), "state": "xyz"}))
+            .send()
+            .expect("approve");
+        assert_eq!(resp.status(), 200);
+        let redirect = resp.json::<Value>().expect("approve json")["redirect"].as_str().expect("redirect").to_string();
+        let url = reqwest::Url::parse(&redirect).expect("redirect url");
+        assert!(redirect.starts_with(REDIRECT));
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs["state"], "xyz");
+        pairs["code"].clone()
+    }
+
+    fn token(server: &TestServer, form: &[(&str, &str)]) -> (reqwest::StatusCode, Value) {
+        let resp = server.http().post(format!("{}/oauth/token", server.url)).form(form).send().expect("token");
+        (resp.status(), resp.json().unwrap_or(Value::Null))
+    }
+
+    /// Full authorization-code flow. Returns (access, refresh, client_id).
+    fn authorize(server: &TestServer, jwt: &str) -> (String, String, String) {
+        let client_id = register(server);
+        let code = approve(server, jwt, &client_id);
+        let (status, body) = token(server, &[
+            ("grant_type", "authorization_code"), ("client_id", &client_id), ("code", &code),
+            ("code_verifier", VERIFIER), ("redirect_uri", REDIRECT),
+        ]);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["token_type"], "Bearer");
+        (body["access_token"].as_str().unwrap().to_string(), body["refresh_token"].as_str().unwrap().to_string(), client_id)
+    }
+
+    fn mcp(server: &TestServer, access: &str, body: Value) -> reqwest::blocking::Response {
+        server.http().post(format!("{}/mcp", server.url)).bearer_auth(access).json(&body).send().expect("mcp")
+    }
+
+    fn call(server: &TestServer, access: &str, method: &str, params: Value) -> Value {
+        let resp = mcp(server, access, json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}));
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().expect("mcp json");
+        assert_eq!(body["id"], 7);
+        body
+    }
+
+    fn tool(server: &TestServer, access: &str, name: &str, args: Value) -> (String, bool) {
+        let body = call(server, access, "tools/call", json!({"name": name, "arguments": args}));
+        let result = &body["result"];
+        (result["content"][0]["text"].as_str().unwrap_or_default().to_string(), result["isError"] == true)
+    }
+
+    fn hub_request(server: &TestServer, jwt: &str, id: &str) -> tungstenite::handshake::client::Request {
+        let ws = format!("{}/mcp/hub?id={id}&label=Hub%20{id}", server.api_url.replacen("http", "ws", 1));
+        let mut req = ws.into_client_request().expect("ws request");
+        req.headers_mut().insert("Authorization", format!("Bearer {jwt}").parse().unwrap());
+        req
+    }
+
+    /// A hub that answers every request with a result naming itself.
+    fn spawn_hub(server: &TestServer, jwt: &str, id: &'static str) {
+        let (mut socket, _) = tungstenite::connect(hub_request(server, jwt, id)).expect("hub connect");
+        std::thread::spawn(move || {
+            while let Ok(msg) = socket.read() {
+                let Message::Text(text) = msg else { continue };
+                let frame: Value = serde_json::from_str(&text).expect("frame json");
+                let req = &frame["message"];
+                let result = match req["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                            "serverInfo": {"name": id, "version": "1"}}),
+                    "tools/list" => json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+                    "tools/call" => json!({"content": [{"type": "text",
+                        "text": format!("{id}:{}", req["params"]["name"].as_str().unwrap_or_default())}], "isError": false}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id": frame["id"], "message": {"jsonrpc": "2.0", "id": req["id"], "result": result}});
+                if socket.send(Message::text(reply.to_string())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn hub_names(server: &TestServer, access: &str) -> Vec<String> {
+        let (text, _) = tool(server, access, "list_hubs", json!({}));
+        let hubs: Vec<Value> = serde_json::from_str(&text).expect("list_hubs json");
+        hubs.iter().map(|h| h["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn wait_hubs(server: &TestServer, access: &str, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub_names(server, access).len() != count {
+            assert!(Instant::now() < deadline, "hubs did not reach {count}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn test_mcp_relay_discovery_and_challenge() {
+        let server = TestServer::start();
+        let resp = server.http().post(format!("{}/mcp", server.url))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})).send().expect("mcp");
+        assert_eq!(resp.status(), 401);
+        let challenge = resp.headers()["www-authenticate"].to_str().unwrap().to_string();
+        assert!(challenge.contains("resource_metadata=") && challenge.contains("/.well-known/oauth-protected-resource"));
+        assert_eq!(mcp(&server, "susi_mcp_bogus", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).status(), 401);
+
+        let get = |path: &str| server.http().get(format!("{}{}", server.url, path)).send().expect("get").json::<Value>().expect("json");
+        let resource = get("/.well-known/oauth-protected-resource");
+        assert_eq!(resource["resource"], format!("{}/mcp", server.url));
+        assert_eq!(resource["authorization_servers"][0], server.url.as_str());
+        assert_eq!(get("/.well-known/oauth-protected-resource/mcp"), resource);
+        let meta = get("/.well-known/oauth-authorization-server");
+        assert_eq!(meta["issuer"], server.url.as_str());
+        assert_eq!(meta["token_endpoint"], format!("{}/oauth/token", server.url));
+        assert_eq!(meta["code_challenge_methods_supported"][0], "S256");
+    }
+
+    #[test]
+    fn test_mcp_relay_oauth_rules() {
+        let server = TestServer::start();
+        let admin = server.admin_token();
+        let http = server.http();
+
+        for bad in [json!(["http://example.com/cb"]), json!([]), json!(["javascript:alert(1)"])] {
+            let resp = http.post(format!("{}/oauth/register", server.url))
+                .json(&json!({"redirect_uris": bad})).send().expect("register");
+            assert_eq!(resp.status(), 400);
+        }
+
+        let client_id = register(&server);
+        let authorize = |query: &str| http.get(format!("{}/oauth/authorize?{}", server.url, query)).send().expect("authorize");
+        let good = format!("client_id={client_id}&redirect_uri={REDIRECT}&response_type=code&code_challenge={}&code_challenge_method=S256", challenge());
+        let page = authorize(&good);
+        assert_eq!(page.status(), 200);
+        let html = page.text().unwrap();
+        assert!(html.contains("&lt;Client&gt;") &&!html.contains("<Client>"), "client name must be escaped");
+        assert_eq!(authorize(&good.replace("localhost:9", "evil.example")).status(), 400);
+        assert_eq!(authorize(&good.replace("S256", "plain")).status(), 400);
+        assert_eq!(authorize(&good.replace(&client_id, "unknown")).status(), 400);
+
+        // Approval needs a session and a registered redirect target.
+        let body = json!({"client_id": client_id, "redirect_uri": REDIRECT, "code_challenge": challenge()});
+        assert_eq!(http.post(format!("{}/oauth/approve", server.api_url)).json(&body).send().unwrap().status(), 401);
+        let mut foreign = body.clone();
+        foreign["redirect_uri"] = json!("https://evil.example/cb");
+        assert_eq!(http.post(format!("{}/oauth/approve", server.api_url)).bearer_auth(&admin).json(&foreign).send().unwrap().status(), 400);
+
+        // Wrong verifier burns the code; a code is single use; client must match.
+        let exchange = |code: &str, verifier: &str, client: &str| token(&server, &[
+            ("grant_type", "authorization_code"), ("client_id", client), ("code", code),
+            ("code_verifier", verifier), ("redirect_uri", REDIRECT),
+        ]);
+        let code = approve(&server, &admin, &client_id);
+        assert_eq!(exchange(&code, "wrong-verifier", &client_id).1["error"], "invalid_grant");
+        assert_eq!(exchange(&code, VERIFIER, &client_id).1["error"], "invalid_grant");
+        let code = approve(&server, &admin, &client_id);
+        assert_eq!(exchange(&code, VERIFIER, "other-client").1["error"], "invalid_grant");
+        let code = approve(&server, &admin, &client_id);
+        let (status, first) = exchange(&code, VERIFIER, &client_id);
+        assert_eq!(status, 200);
+        assert_eq!(exchange(&code, VERIFIER, &client_id).1["error"], "invalid_grant");
+        assert_eq!(token(&server, &[("grant_type", "password")]).1["error"], "unsupported_grant_type");
+
+        // Refresh rotates both tokens.
+        let access = first["access_token"].as_str().unwrap();
+        let refresh = first["refresh_token"].as_str().unwrap();
+        assert_eq!(call(&server, access, "ping", json!({}))["result"], json!({}));
+        let rotate = |r: &str, client: &str| token(&server, &[("grant_type", "refresh_token"), ("client_id", client), ("refresh_token", r)]);
+        assert_eq!(rotate(refresh, "other-client").1["error"], "invalid_grant");
+        let (status, second) = rotate(refresh, &client_id);
+        assert_eq!(status, 200);
+        assert_eq!(rotate(refresh, &client_id).1["error"], "invalid_grant");
+        assert_eq!(mcp(&server, access, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).status(), 401);
+        assert_eq!(call(&server, second["access_token"].as_str().unwrap(), "ping", json!({}))["result"], json!({}));
+        // An access token is not a session, and a session is not an access token.
+        assert_eq!(http.get(format!("{}/auth/status", server.api_url)).bearer_auth(second["access_token"].as_str().unwrap()).send().unwrap().status(), 401);
+        assert_eq!(mcp(&server, &admin, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).status(), 401);
+    }
+
+    #[test]
+    fn test_mcp_relay_forwards_to_own_hubs() {
+        let server = TestServer::start();
+        let admin = server.admin_token();
+        let (access, _, _) = authorize(&server, &admin);
+
+        // No hub online: the connector still initializes and explains itself.
+        let init = call(&server, &access, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}));
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("No FusionHub is online"));
+        let names = |v: &Value| v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&call(&server, &access, "tools/list", json!({}))), ["list_hubs", "select_hub"]);
+        let (text, is_error) = tool(&server, &access, "echo", json!({}));
+        assert!(is_error && text.contains("No FusionHub is online"));
+        assert!(call(&server, &access, "resources/list", json!({}))["error"]["message"].as_str().unwrap().contains("No FusionHub"));
+        assert_eq!(mcp(&server, &access, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).status(), 202);
+
+        // A hub needs a valid session.
+        assert!(tungstenite::connect(hub_request(&server, "bogus", "x")).is_err());
+
+        // One hub: everything is forwarded to it.
+        spawn_hub(&server, &admin, "a");
+        wait_hubs(&server, &access, 1);
+        let init = call(&server, &access, "initialize", json!({"protocolVersion": "2025-06-18"}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "a");
+        assert_eq!(names(&call(&server, &access, "tools/list", json!({}))), ["echo", "list_hubs", "select_hub"]);
+        assert_eq!(tool(&server, &access, "echo", json!({})), ("a:echo".to_string(), false));
+
+        // Another user's grant sees none of it.
+        server.http().post(format!("{}/auth/users", server.api_url)).bearer_auth(&admin)
+            .json(&json!({"username": "bob", "email": "bob@example.com", "role": "user", "password": "bobpass12345"}))
+            .send().expect("create user").error_for_status().expect("create user ok");
+        let bob = server.elevated_token("bob", "bobpass12345");
+        let (bob_access, _, _) = authorize(&server, &bob);
+        assert!(hub_names(&server, &bob_access).is_empty());
+        assert!(tool(&server, &bob_access, "echo", json!({})).1);
+        assert!(tool(&server, &bob_access, "select_hub", json!({"hub": "a"})).1);
+
+        // Two hubs: the caller has to pick one.
+        spawn_hub(&server, &admin, "b");
+        wait_hubs(&server, &access, 2);
+        let (text, is_error) = tool(&server, &access, "echo", json!({}));
+        assert!(is_error && text.contains("Hub a") && text.contains("Hub b"), "{text}");
+        assert!(tool(&server, &access, "select_hub", json!({"hub": "nope"})).1);
+        assert_eq!(tool(&server, &access, "select_hub", json!({"hub": "Hub b"})).0, "Selected 'Hub b'");
+        assert_eq!(tool(&server, &access, "echo", json!({})).0, "b:echo");
+        assert_eq!(tool(&server, &access, "select_hub", json!({"hub": "a"})).0, "Selected 'Hub a'");
+        assert_eq!(tool(&server, &access, "echo", json!({})).0, "a:echo");
+        let (text, _) = tool(&server, &access, "list_hubs", json!({}));
+        let hubs: Vec<Value> = serde_json::from_str(&text).unwrap();
+        assert!(hubs.iter().any(|h| h["id"] == "a" && h["selected"] == true && h["hub"] == "Hub a"));
+        assert!(hubs.iter().any(|h| h["id"] == "b" && h["selected"] == false));
+
+        // Reconnecting under the same id replaces the old entry.
+        spawn_hub(&server, &admin, "b");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(hub_names(&server, &access).len(), 2);
+
+        // A logged-out session cannot bring up another hub.
+        server.http().post(format!("{}/auth/logout", server.api_url)).bearer_auth(&admin).send().expect("logout");
+        assert!(tungstenite::connect(hub_request(&server, &admin, "c")).is_err());
+    }
+}

@@ -18,6 +18,7 @@ mod releases;
 mod workspaces;
 mod tickets;
 mod newsletter;
+mod mcp_relay;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -343,6 +344,7 @@ struct AppState {
     /// Wakes the drain loop the moment a campaign is queued, so Send acts
     /// immediately instead of waiting out the tick interval.
     newsletter_wake: tokio::sync::Notify,
+    mcp: mcp_relay::RelayState,
 }
 
 // Sign-in code TTL: long enough for a user to switch to their mail client and
@@ -3174,6 +3176,7 @@ async fn main() -> Result<()> {
         backup_running: AtomicBool::new(false),
         newsletter_sending: AtomicBool::new(false),
         newsletter_wake: tokio::sync::Notify::new(),
+        mcp: Default::default(),
     });
 
     // Owner bootstrap. Ownership can otherwise only come from an existing
@@ -3240,6 +3243,7 @@ async fn main() -> Result<()> {
                 tick.tick().await;
                 let (stale_sessions, old_audit, stale_devices, old_deliveries, scrubbed_orders) = {
                     let db = state_bg.db.lock();
+                    let _ = db.purge_expired_oauth();
                     (
                         db.purge_stale_sessions(SESSION_JWT_TTL_DAYS + 1).unwrap_or(0),
                         db.purge_audit_log(AUDIT_LOG_RETENTION_DAYS).unwrap_or(0),
@@ -3306,6 +3310,16 @@ async fn main() -> Result<()> {
         .route("/api/v1/indexnow/{filename}", get(website::handle_indexnow_key_file))
         // Health
         .route("/health", get(handle_health))
+        // MCP relay: OAuth for MCP clients, the endpoint itself, the hub tunnel
+        .route("/.well-known/oauth-protected-resource", get(mcp_relay::handle_resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(mcp_relay::handle_resource_metadata))
+        .route("/.well-known/oauth-authorization-server", get(mcp_relay::handle_server_metadata))
+        .route("/oauth/register", post(mcp_relay::handle_register))
+        .route("/oauth/authorize", get(mcp_relay::handle_authorize))
+        .route("/oauth/token", post(mcp_relay::handle_token))
+        .route("/api/v1/oauth/approve", post(mcp_relay::handle_approve))
+        .route("/api/v1/mcp/hub", get(mcp_relay::handle_hub))
+        .route("/mcp", post(mcp_relay::handle_mcp))
         // Available license features
         .route("/api/v1/features", get(handle_features))
         // Auth endpoints

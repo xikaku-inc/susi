@@ -234,6 +234,7 @@ impl LicenseDb {
         run("DELETE FROM login_tokens WHERE username = ?1")?;
         run("DELETE FROM totp_backup_codes WHERE username = ?1")?;
         run("DELETE FROM api_tokens WHERE username = ?1")?;
+        run("DELETE FROM oauth_tokens WHERE username = ?1")?;
         // Erasure (GDPR Art 17): usernames can be email addresses, so every
         // column still holding one is scrubbed rather than kept as history.
         // Newsletter delivery rows keep their per-issue counts but lose the
@@ -371,6 +372,7 @@ impl LicenseDb {
         run("UPDATE login_tokens SET username = ?1 WHERE username = ?2")?;
         run("UPDATE totp_backup_codes SET username = ?1 WHERE username = ?2")?;
         run("UPDATE api_tokens SET username = ?1 WHERE username = ?2")?;
+        run("UPDATE oauth_tokens SET username = ?1 WHERE username = ?2")?;
         // Attribution columns: keep authorship pointing at the live account.
         run("UPDATE config_revisions SET author = ?1 WHERE author = ?2")?;
         run("UPDATE workspace_graphs SET updated_by = ?1 WHERE updated_by = ?2")?;
