@@ -21,6 +21,37 @@ pub(crate) fn blocking_run<F: std::future::Future>(fut: F) -> F::Output {
         .block_on(fut)
 }
 
+/// Write `contents` to a temporary file next to `path` and rename it over `path`,
+/// so that readers see either the old or the new file, never a partial one.
+/// On Windows the rename also succeeds while another process holds `path` open,
+/// as long as it opened it with `FILE_SHARE_DELETE` (as `std::fs::File` does).
+async fn write_replace(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::AsyncWriteExt;
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let result = async {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(contents.as_bytes()).await?;
+        f.flush().await?;
+        f.sync_all().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
+}
+
 /// Result of a license verification.
 #[derive(Debug)]
 pub enum LicenseStatus {
@@ -323,7 +354,9 @@ impl LicenseClient {
             match self.try_online_verify_async(server_url, license_key).await {
                 Ok(signed) => {
                     if let Ok(json) = serde_json::to_string_pretty(&signed) {
-                        let _ = tokio::fs::write(path, json).await;
+                        if let Err(e) = write_replace(path, &json).await {
+                            log::warn!("Failed to write license file {}: {}", path.display(), e);
+                        }
                     }
                     return self.verify_signed(&signed);
                 }
@@ -346,6 +379,11 @@ impl LicenseClient {
                     log::warn!("Binary not signed correctly - removing cached file");
                     let _ = tokio::fs::remove_file(path).await;
                     return LicenseStatus::UnsignedBinary;
+                }
+                Err(LicenseError::Expired(_)) => {
+                    log::warn!("License expired on server - removing cached file");
+                    let _ = tokio::fs::remove_file(path).await;
+                    return LicenseStatus::Expired { expired_at: Utc::now() };
                 }
                 Err(e) => {
                     log::warn!("Online license verify failed, using cached file: {}", e);
@@ -387,13 +425,16 @@ impl LicenseClient {
         {
             Ok(signed) => {
                 if let Ok(json) = serde_json::to_string_pretty(&signed) {
-                    let _ = tokio::fs::write(path, json).await;
+                    if let Err(e) = write_replace(path, &json).await {
+                        log::warn!("Failed to write license file {}: {}", path.display(), e);
+                    }
                 }
                 self.verify_signed(&signed)
             }
             Err(LicenseError::Revoked) => LicenseStatus::Revoked,
             Err(LicenseError::Deactivated) => LicenseStatus::Deactivated,
             Err(LicenseError::NotFound) => LicenseStatus::InvalidLicenseKey,
+            Err(LicenseError::Expired(_)) => LicenseStatus::Expired { expired_at: Utc::now() },
             Err(LicenseError::MachineLimitReached(max)) => {
                 LicenseStatus::Error(format!("Machine limit reached: {}", max))
             }
@@ -547,18 +588,19 @@ impl LicenseClient {
     /// Verify a license from a connected USB hardware token.
     /// Scans all connected USB mass storage devices for a valid token.
     pub fn verify_token(&self) -> LicenseStatus {
-        let devices = match susi_core::usb::enumerate_usb_devices() {
-            Ok(d) => d,
-            Err(e) => return LicenseStatus::Error(format!("USB enumeration failed: {}", e)),
-        };
-
-        if devices.is_empty() {
-            return LicenseStatus::TokenNotFound;
+        match susi_core::usb::enumerate_usb_devices() {
+            Ok(devices) => self.verify_token_on(&devices),
+            Err(e) => LicenseStatus::Error(format!("USB enumeration failed: {}", e)),
         }
+    }
 
+    /// Verify the tokens on the given USB devices. A readable but invalid
+    /// token reports its own status (e.g. Expired) so the caller can show why.
+    pub fn verify_token_on(&self, devices: &[susi_core::usb::UsbDevice]) -> LicenseStatus {
+        let mut last_invalid = None;
         let mut last_error = String::new();
 
-        for device in &devices {
+        for device in devices {
             let token_path = susi_core::token::token_file_path(&device.mount_path);
             if !token_path.exists() {
                 continue;
@@ -571,11 +613,7 @@ impl LicenseClient {
                     if status.is_valid() {
                         return status;
                     }
-                    last_error = format!(
-                        "Token on {} invalid: {:?}",
-                        device.mount_path.display(),
-                        status
-                    );
+                    last_invalid = Some(status);
                 }
                 Err(e) => {
                     last_error = format!(
@@ -588,7 +626,9 @@ impl LicenseClient {
             }
         }
 
-        if last_error.is_empty() {
+        if let Some(status) = last_invalid {
+            status
+        } else if last_error.is_empty() {
             LicenseStatus::TokenNotFound
         } else {
             LicenseStatus::Error(format!(
@@ -635,11 +675,8 @@ mod tests {
         }
     }
 
-    // Real fingerprint lookup fails on some CI runners (e.g. GitHub's
-    // ubuntu-latest where /sys/block/<disk>/serial is empty), which would
-    // cause every verify_signed call to fall through to LicenseStatus::Error
-    // regardless of actual signature validity. The tests do not care about
-    // machine-binding - pin a stable synthetic code via the override.
+    // Pin a synthetic machine code so the tests don't depend on the hardware
+    // they run on and machine-bound licenses can be built for a known code.
     const TEST_MACHINE_CODE: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -1098,6 +1135,104 @@ mod tests {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
 
+    fn seed_cache(private: &rsa::RsaPrivateKey, name: &str) -> std::path::PathBuf {
+        let signed = sign_license(private, &make_valid_payload(None)).unwrap();
+        let tmp = std::env::temp_dir().join(name);
+        std::fs::write(&tmp, serde_json::to_string_pretty(&signed).unwrap()).unwrap();
+        tmp
+    }
+
+    /// An expiry set on the server is final: the cached lease must not keep
+    /// the license alive.
+    #[tokio::test]
+    async fn test_verify_and_refresh_clears_cache_on_server_expiry() {
+        let url = spawn_canned_http_response(403, r#"{"error":"License has expired"}"#).await;
+        let (_, pub_pem, private) = make_keypair_pems();
+        let client = new_test_client_with_server(&pub_pem, url);
+        let tmp = seed_cache(&private, "test_server_expiry_cache.json");
+
+        let status = client.verify_and_refresh_async(&tmp, "ANY-KEY", None).await;
+        assert!(matches!(status, LicenseStatus::Expired { .. }), "got {:?}", status);
+        assert!(!tmp.exists(), "cached license file must be deleted on server expiry");
+    }
+
+    /// A failed activation reports the server's answer but never touches the
+    /// cache: the key may differ from the one currently in use.
+    #[tokio::test]
+    async fn test_activate_reports_server_answer_and_keeps_cache() {
+        let cases: [(u16, &'static str, fn(&LicenseStatus) -> bool); 4] = [
+            (403, r#"{"error":"License has expired"}"#, |s| matches!(s, LicenseStatus::Expired { .. })),
+            (403, r#"{"error":"License has been revoked"}"#, |s| matches!(s, LicenseStatus::Revoked)),
+            (404, r#"{"error":"License key not found"}"#, |s| matches!(s, LicenseStatus::InvalidLicenseKey)),
+            (403, r#"{"error":"Machine limit reached (max 1)"}"#, |s| matches!(s, LicenseStatus::Error(_))),
+        ];
+        let (_, pub_pem, private) = make_keypair_pems();
+        for (i, (code, body, expected)) in cases.into_iter().enumerate() {
+            let url = spawn_canned_http_response(code, body).await;
+            let client = new_test_client_with_server(&pub_pem, url);
+            let tmp = seed_cache(&private, &format!("test_activate_keeps_cache_{}.json", i));
+
+            let status = client.activate_async(&tmp, "OTHER-KEY", None).await;
+            assert!(expected(&status), "{}: got {:?}", body, status);
+            assert!(tmp.exists(), "{}: activate must not delete the cache", body);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn token_device(private: &rsa::RsaPrivateKey, payload: &LicensePayload, serial: &str) -> susi_core::usb::UsbDevice {
+        let mount = std::env::temp_dir().join(format!("susi-token-test-{}-{}", std::process::id(), serial));
+        let _ = std::fs::remove_dir_all(&mount);
+        std::fs::create_dir_all(&mount).unwrap();
+        let signed = sign_license(private, payload).unwrap();
+        susi_core::token::write_token(&mount, &signed, serial).unwrap();
+        susi_core::usb::UsbDevice { serial: serial.into(), mount_path: mount, name: "test".into() }
+    }
+
+    #[test]
+    fn test_verify_token_on_valid_token() {
+        let (_, pub_pem, private) = make_keypair_pems();
+        let client = new_test_client(&pub_pem);
+        let device = token_device(&private, &make_valid_payload(None), "SERIAL-VALID");
+        assert!(client.verify_token_on(&[device]).is_valid());
+    }
+
+    #[test]
+    fn test_verify_token_on_reports_expired_token() {
+        let (_, pub_pem, private) = make_keypair_pems();
+        let client = new_test_client(&pub_pem);
+        let mut payload = make_valid_payload(None);
+        payload.expires = Some(Utc::now() - Duration::days(1));
+        let device = token_device(&private, &payload, "SERIAL-EXPIRED");
+        let status = client.verify_token_on(&[device]);
+        assert!(matches!(status, LicenseStatus::Expired { .. }), "got {:?}", status);
+    }
+
+    #[test]
+    fn test_verify_token_on_prefers_a_valid_token() {
+        let (_, pub_pem, private) = make_keypair_pems();
+        let client = new_test_client(&pub_pem);
+        let mut expired = make_valid_payload(None);
+        expired.expires = Some(Utc::now() - Duration::days(1));
+        let devices = [
+            token_device(&private, &expired, "SERIAL-A"),
+            token_device(&private, &make_valid_payload(None), "SERIAL-B"),
+        ];
+        assert!(client.verify_token_on(&devices).is_valid());
+    }
+
+    #[test]
+    fn test_verify_token_on_without_token() {
+        let (_, pub_pem, _) = make_keypair_pems();
+        let client = new_test_client(&pub_pem);
+        assert!(matches!(client.verify_token_on(&[]), LicenseStatus::TokenNotFound));
+        let empty = susi_core::usb::UsbDevice {
+            serial: "S".into(),
+            mount_path: std::env::temp_dir().join("susi-token-test-empty-mount"),
+            name: "empty".into(),
+        };
+        assert!(matches!(client.verify_token_on(&[empty]), LicenseStatus::TokenNotFound));
+    }
+
     #[tokio::test]
     async fn test_sync_verify_file_from_async_context() {
         // The sync wrapper uses its own current-thread runtime inside block_on.
@@ -1121,5 +1256,143 @@ mod tests {
         assert!(status.is_valid());
 
         let _ = tokio::fs::remove_file(&tmp).await;
+    }
+
+    /// Create an empty directory for one test, so it can check for leftover temporary files.
+    fn empty_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("susi_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entry_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn test_write_replace_while_reader_holds_file() {
+        use std::io::Read;
+        let dir = empty_test_dir("replace_held");
+        let path = dir.join("license.json");
+        std::fs::write(&path, "old").unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+
+        write_replace(&path, "new").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(
+            seen, "old",
+            "an open handle must keep reading the replaced file"
+        );
+        drop(held);
+        assert_eq!(entry_count(&dir), 1, "temporary file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader that doesn't share delete access (e.g. MSVC's std::ifstream)
+    /// blocks the rename on Windows. The write must then fail without touching
+    /// the existing file or leaving the temporary file behind.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_write_replace_fails_cleanly_when_reader_denies_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = empty_test_dir("replace_denied");
+        let path = dir.join("license.json");
+        std::fs::write(&path, "old").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        assert!(write_replace(&path, "new").await.is_err());
+
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(entry_count(&dir), 1, "temporary file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: verify_file must never see a partly written license while
+    /// another task keeps rewriting the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_verify_file_during_concurrent_writes() {
+        let (_, pub_pem, private) = make_keypair_pems();
+        let client = new_test_client(&pub_pem);
+        let mut payload = make_valid_payload(None);
+        let a = serde_json::to_string_pretty(&sign_license(&private, &payload).unwrap()).unwrap();
+        payload.features = (0..200).map(|i| format!("feature_{}", i)).collect();
+        let b = serde_json::to_string_pretty(&sign_license(&private, &payload).unwrap()).unwrap();
+
+        let dir = empty_test_dir("replace_concurrent");
+        let path = dir.join("license.json");
+        write_replace(&path, &a).await.unwrap();
+
+        let writer = tokio::spawn({
+            let path = path.clone();
+            async move {
+                for i in 0..200 {
+                    write_replace(&path, if i % 2 == 0 { &b } else { &a })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut reads = 0;
+        while !writer.is_finished() {
+            let status = client.verify_file_async(&path).await;
+            assert!(status.is_valid(), "read {}: {:?}", reads, status);
+            reads += 1;
+        }
+        writer.await.unwrap();
+        assert!(reads > 0);
+        assert_eq!(entry_count(&dir), 1, "temporary file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a refresh must replace the cached license file instead of
+    /// rewriting it in place, so that a reader holding it open keeps a complete copy.
+    #[tokio::test]
+    async fn test_verify_and_refresh_replaces_cached_file() {
+        use std::io::Read;
+        let (_, pub_pem, private) = make_keypair_pems();
+        let mut payload = make_valid_payload(None);
+        let old = serde_json::to_string_pretty(&sign_license(&private, &payload).unwrap()).unwrap();
+        payload.lease_expires = Some(Utc::now() + Duration::hours(72));
+        let refreshed = sign_license(&private, &payload).unwrap();
+        let body: &'static str =
+            Box::leak(serde_json::to_string(&refreshed).unwrap().into_boxed_str());
+        let url = spawn_canned_http_response(200, body).await;
+        let client = new_test_client_with_server(&pub_pem, url);
+
+        let dir = empty_test_dir("refresh_replace");
+        let path = dir.join("license.json");
+        std::fs::write(&path, &old).unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+
+        let status = client
+            .verify_and_refresh_async(&path, "ANY-KEY", None)
+            .await;
+
+        assert!(status.is_valid(), "got {:?}", status);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string_pretty(&refreshed).unwrap()
+        );
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(
+            seen, old,
+            "an open handle must keep reading the replaced file"
+        );
+        drop(held);
+        assert_eq!(entry_count(&dir), 1, "temporary file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

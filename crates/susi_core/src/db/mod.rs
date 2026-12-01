@@ -21,6 +21,10 @@ pub const DEFAULT_PRODUCT: &str = "fusionhub";
 //   admin  - full site administration
 //   owner  - admin, plus newsletter sending and granting/revoking owner
 //
+// `site_admin` sits outside the tiers: a `user` who may additionally edit the
+// websites listed in `users.admin_sites`, and nothing else. It is NOT an
+// admin role - every admin gate keeps denying it.
+//
 // `owner` is a SUPERSET of `admin`, so no admin gate may compare the role
 // against "admin" directly - an owner failing such a check would silently lose
 // access to the rest of the application. Every gate goes through
@@ -29,6 +33,7 @@ pub const DEFAULT_PRODUCT: &str = "fusionhub";
 pub const ROLE_USER: &str = "user";
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_OWNER: &str = "owner";
+pub const ROLE_SITE_ADMIN: &str = "site_admin";
 
 /// The site owning unscoped legacy data - the same fixed id the server's site
 /// registry uses. Account-level newsletter consent maps onto this site's
@@ -46,7 +51,18 @@ pub fn is_owner_role(role: &str) -> bool {
 }
 
 pub fn is_valid_role(role: &str) -> bool {
-    matches!(role, ROLE_USER | ROLE_ADMIN | ROLE_OWNER)
+    matches!(role, ROLE_USER | ROLE_ADMIN | ROLE_OWNER | ROLE_SITE_ADMIN)
+}
+
+/// Roles that can publish or administer, and so must hold a password and 2FA.
+pub fn is_privileged_role(role: &str) -> bool {
+    is_admin_role(role) || role == ROLE_SITE_ADMIN
+}
+
+/// Whether a `site_admin` with the given comma-separated `admin_sites` grant
+/// may administer `site`.
+pub fn site_admin_covers(role: &str, admin_sites: &str, site: &str) -> bool {
+    role == ROLE_SITE_ADMIN && admin_sites.split(',').any(|s| s == site)
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +76,8 @@ pub struct UserInfo {
     pub newsletter_opt_in: bool,
     pub first_name: String,
     pub last_name: String,
+    /// Comma-separated site ids a `site_admin` may edit; empty otherwise.
+    pub admin_sites: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -984,6 +1002,9 @@ impl LicenseDb {
         let _ = self
             .conn
             .execute_batch("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin';");
+        let _ = self
+            .conn
+            .execute_batch("ALTER TABLE users ADD COLUMN admin_sites TEXT NOT NULL DEFAULT '';");
 
         // Tag doc pages / assets with their origin so a new release tag can
         // inherit hand-authored pages from the prior release without dragging
@@ -1424,6 +1445,11 @@ impl LicenseDb {
         // image, else the site card).
         let _ = self.conn.execute_batch(
             "ALTER TABLE website_pages ADD COLUMN og_image TEXT NOT NULL DEFAULT '';",
+        );
+
+        // Short sidebar label (empty = the page title).
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE website_pages ADD COLUMN nav_title TEXT NOT NULL DEFAULT '';",
         );
 
         // Per-site newsletters: existing issues belong to the default site.
@@ -2006,7 +2032,7 @@ mod tests {
     fn test_retired_pages_migrate_to_redirect_map() {
         let mut db = test_db();
         let mut page = |slug: &str, kind: &str, redirect_to: &str| {
-            db.upsert_website_page("xikaku", "", slug, slug, "x", None, 0, "", kind, "", "", redirect_to, "", "", None).unwrap();
+            db.upsert_website_page("xikaku", "", slug, slug, "x", None, 0, "", kind, "", "", redirect_to, "", "", "", None).unwrap();
         };
         page("lpms-curs3", "page", "");
         page("old", "page", "lpms-curs3");
@@ -2204,7 +2230,7 @@ mod tests {
         db.seed_admin("hash").unwrap();
         db.create_user("writer", "hash", "user").unwrap();
         db.set_user_name("writer", "Klaus", "Petersen").unwrap();
-        db.upsert_website_page("xikaku", "", "post-1", "Post", "# Post", None, 0, "", "post", "2026-08-05", "writer", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "post-1", "Post", "# Post", None, 0, "", "post", "2026-08-05", "writer", "", "", "", "", None)
             .unwrap();
         assert_eq!(db.get_website_page("xikaku", "", "post-1").unwrap().unwrap().9, "writer");
 
@@ -2337,6 +2363,24 @@ mod tests {
             .unwrap()
             .expect("present");
         assert!(row.revoked);
+
+        // Delete removes the revoked row entirely.
+        assert!(db.delete_api_token(id).unwrap());
+        assert!(!db.delete_api_token(id).unwrap());
+        assert!(db.find_api_token_by_hash("h-abcdef").unwrap().is_none());
+        assert!(db.list_api_tokens_for_user("admin").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_api_token_delete_requires_inactive() {
+        let db = test_db();
+        db.seed_admin("hash").unwrap();
+        let active = db.insert_api_token("admin", "a", "h-a", "p-a", 365).unwrap();
+        assert!(!db.delete_api_token(active).unwrap());
+        assert!(db.find_api_token_by_hash("h-a").unwrap().is_some());
+
+        let expired = db.insert_api_token("admin", "e", "h-e", "p-e", -1).unwrap();
+        assert!(db.delete_api_token(expired).unwrap());
     }
 
     #[test]
@@ -3961,6 +4005,7 @@ mod tests {
         db.insert_invitation_token("inv-1", "alice", 7 * 24 * 3600)
             .unwrap();
         assert!(db.has_pending_invitation("alice").unwrap());
+        assert!(db.pending_invitation_usernames().unwrap().contains("alice"));
 
         // Same consume function handles both kinds - invitee uses the
         // existing /#/reset/<token> endpoint to pick their initial password.
@@ -3971,6 +4016,7 @@ mod tests {
         assert!(db.consume_password_reset_token("inv-1").unwrap().is_none());
         // Consumed → no longer "pending".
         assert!(!db.has_pending_invitation("alice").unwrap());
+        assert!(db.pending_invitation_usernames().unwrap().is_empty());
     }
 
     #[test]
@@ -3999,6 +4045,7 @@ mod tests {
 
         db.insert_invitation_token("stale", "carol", -1).unwrap();
         assert!(!db.has_pending_invitation("carol").unwrap());
+        assert!(db.pending_invitation_usernames().unwrap().is_empty());
         assert!(db.consume_password_reset_token("stale").unwrap().is_none());
     }
 
@@ -4044,7 +4091,7 @@ mod tests {
     fn test_asset_usage_and_rename_covers_shop_products() {
         let mut db = test_db();
         db.upsert_website_asset("xikaku", "sensor.png", 123).unwrap();
-        db.upsert_website_page("xikaku", "", "intro", "Intro", "![img](sensor.png)", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "intro", "Intro", "![img](sensor.png)", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
         db.upsert_product("xikaku", "lpms-b2", "LPMS-B2", "", 34900, "usd", Some("sensor.png"), "txcd", true, 0, "", "", 0)
             .unwrap();
@@ -4074,7 +4121,7 @@ mod tests {
     #[test]
     fn test_website_page_hidden_flag() {
         let mut db = test_db();
-        db.upsert_website_page("xikaku", "", "about", "About", "# About", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "about", "About", "# About", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
 
         // New pages default to visible.
@@ -4086,7 +4133,7 @@ mod tests {
         // Hide, verify, and check that editing the page keeps it hidden.
         assert!(db.set_website_page_hidden("xikaku", "", "about", true).unwrap());
         assert!(db.get_website_page("xikaku", "", "about").unwrap().unwrap().6);
-        db.upsert_website_page("xikaku", "", "about", "About v2", "# About v2", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "about", "About v2", "# About v2", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
         assert!(
             db.get_website_page("xikaku", "", "about").unwrap().unwrap().6,
@@ -4106,9 +4153,9 @@ mod tests {
     #[test]
     fn test_website_pages_are_site_scoped() {
         let mut db = test_db();
-        db.upsert_website_page("xikaku", "", "contact", "Contact X", "# X", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "contact", "Contact X", "# X", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
-        db.upsert_website_page("lpr", "", "contact", "Contact LP", "# LP", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("lpr", "", "contact", "Contact LP", "# LP", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
 
         assert_eq!(db.get_website_page("xikaku", "", "contact").unwrap().unwrap().0, "Contact X");
@@ -4125,9 +4172,9 @@ mod tests {
         // that site's page bodies.
         db.upsert_website_asset("xikaku", "hero.png", 1).unwrap();
         db.upsert_website_asset("lpr", "hero.png", 2).unwrap();
-        db.upsert_website_page("lpr", "", "home", "Home", "![h](hero.png)", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("lpr", "", "home", "Home", "![h](hero.png)", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
-        db.upsert_website_page("xikaku", "", "home", "Home", "![h](hero.png)", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "home", "Home", "![h](hero.png)", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
         let (ok, n) = db.rename_website_asset("lpr", "hero.png", "banner.png").unwrap();
         assert!(ok);
@@ -4139,7 +4186,7 @@ mod tests {
 
         // Revisions are site-scoped too (both 'home' pages were edited zero
         // times, so seed one revision on lpr only).
-        db.upsert_website_page("lpr", "", "home", "Home v2", "![h](banner.png) more", None, 0, "", "page", "", "", "", "", "", Some("k"))
+        db.upsert_website_page("lpr", "", "home", "Home v2", "![h](banner.png) more", None, 0, "", "page", "", "", "", "", "", "", Some("k"))
             .unwrap();
         assert_eq!(db.list_page_revisions("lpr", "", "home").unwrap().len(), 1);
         assert_eq!(db.list_page_revisions("xikaku", "", "home").unwrap().len(), 0);
@@ -4222,7 +4269,7 @@ mod tests {
         let mut db = LicenseDb::open(&p).unwrap();
         assert_eq!(db.get_website_page("xikaku", "", "about").unwrap().unwrap().0, "About");
         assert_eq!(db.list_website_assets("xikaku").unwrap(), vec![("logo.png".to_string(), 42)]);
-        db.upsert_website_page("lpr", "", "about", "About LP", "", None, 0, "", "page", "", "", "", "", "", None)
+        db.upsert_website_page("lpr", "", "about", "About LP", "", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
         assert_eq!(db.list_website_pages("xikaku").unwrap().len(), 1);
         assert_eq!(db.list_website_pages("lpr").unwrap().len(), 1);
@@ -4322,7 +4369,7 @@ mod tests {
         assert_eq!(db.get_website_page("xikaku", "", "old-post").unwrap().unwrap().9, "");
 
         db.set_user_name("legacy", "Klaus", "Petersen").unwrap();
-        db.upsert_website_page("xikaku", "", "old-post", "Old", "# Old", None, 0, "", "post", "2020-01-01", "legacy", "", "", "", None)
+        db.upsert_website_page("xikaku", "", "old-post", "Old", "# Old", None, 0, "", "post", "2020-01-01", "legacy", "", "", "", "", None)
             .unwrap();
         assert_eq!(db.get_website_page("xikaku", "", "old-post").unwrap().unwrap().9, "legacy");
         assert_eq!(db.list_users().unwrap()[0].last_name, "Petersen");

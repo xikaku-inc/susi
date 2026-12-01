@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Multipart, Path, Query, State},
+    extract::{ConnectInfo, Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -23,7 +23,10 @@ use susi_core::error::LicenseError;
 
 use crate::docs::{docs_llms_section, docs_sitemap_entries, harden_svg_response, safe_filename, DOCS_PUBLIC_BASE};
 use crate::sites::{self, SiteConfig};
-use crate::{error_response, require_admin_full, require_owner, validate_principal, AppState, ErrorResponse};
+use crate::{
+    check_login_rate_limit, client_ip, error_response, require_admin_full, require_owner,
+    require_site_admin, validate_principal, AppState, ErrorResponse,
+};
 
 fn assets_dir(state: &AppState, site: &SiteConfig) -> std::path::PathBuf {
     std::path::Path::new(&state.data_dir)
@@ -155,8 +158,8 @@ fn safe_slug(slug: &str) -> Result<&str, (StatusCode, Json<ErrorResponse>)> {
 /// Row shape returned by `list_website_pages`:
 /// (slug, title, parent_slug, ord, updated_at, meta_description, hidden,
 ///  page_kind, published_at, author_username, redirect_to, lang,
-///  translation_of).
-type PageRow = (String, String, Option<String>, i64, String, String, bool, String, String, String, String, String, String);
+///  translation_of, nav_title).
+type PageRow = (String, String, Option<String>, i64, String, String, bool, String, String, String, String, String, String, String);
 
 /// The rows belonging to one content language ("" = default).
 fn pages_in_lang(pages: &[PageRow], lang: &str) -> Vec<PageRow> {
@@ -175,13 +178,29 @@ fn visible_pages(mut pages: Vec<PageRow>) -> Vec<PageRow> {
     pages
 }
 
-/// True when the request carries a valid full-admin principal. The public
-/// read endpoints use this to include hidden pages for the dashboard/editor.
+/// True when the request carries a valid full-admin principal.
 pub(crate) fn is_admin_request(headers: &HeaderMap, state: &AppState) -> bool {
     validate_principal(headers, state)
         .ok()
         .map(|p| require_admin_full(state, &p).is_ok())
         .unwrap_or(false)
+}
+
+/// True when the request may edit `site`. The public read endpoints use this
+/// to include hidden pages for the dashboard/editor.
+fn is_site_admin_request(headers: &HeaderMap, state: &AppState, site: &SiteConfig) -> bool {
+    validate_principal(headers, state)
+        .ok()
+        .map(|p| require_site_admin(state, &p, site.id).is_ok())
+        .unwrap_or(false)
+}
+
+/// The site ids a `site_admin` caller is limited to; None for everyone else.
+fn site_admin_grant(headers: &HeaderMap, state: &AppState) -> Option<Vec<String>> {
+    let p = validate_principal(headers, state).ok()?;
+    let (role, _, _, admin_sites) = state.db.lock().get_user_admin_check(&p.username).ok()??;
+    (role == susi_core::db::ROLE_SITE_ADMIN)
+        .then(|| admin_sites.split(',').map(str::to_string).collect())
 }
 
 pub async fn handle_list_pages(
@@ -190,7 +209,8 @@ pub async fn handle_list_pages(
     Query(sq): Query<SiteQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
-    let is_admin = is_admin_request(&headers, &state);
+    let is_admin = is_site_admin_request(&headers, &state, site);
+    let grant = site_admin_grant(&headers, &state);
     let nav = nav_structure_json(&state, site);
     let db = state.db.lock();
     let mut pages = db.list_website_pages(site.id).map_err(db_err)?;
@@ -200,10 +220,11 @@ pub async fn handle_list_pages(
     let assets = db.list_website_assets(site.id).map_err(db_err)?;
     let pages_json: Vec<_> = pages
         .into_iter()
-        .map(|(slug, title, parent_slug, ord, updated_at, meta_description, hidden, page_kind, published_at, author_username, _redirect_to, lang, translation_of)| {
+        .map(|(slug, title, parent_slug, ord, updated_at, meta_description, hidden, page_kind, published_at, author_username, _redirect_to, lang, translation_of, nav_title)| {
             let mut row = json!({
                 "slug": slug,
                 "title": title,
+                "nav_title": nav_title,
                 "parent_slug": parent_slug,
                 "ord": ord,
                 "updated_at": updated_at,
@@ -228,7 +249,7 @@ pub async fn handle_list_pages(
         .collect();
     Ok(Json(json!({
         "site": site.id,
-        "sites": sites::all_sites().iter().map(|s| json!({ "id": s.id, "name": s.name, "langs": s.langs, "public_base": s.public_base })).collect::<Vec<_>>(),
+        "sites": sites::all_sites().iter().filter(|s| grant.as_ref().is_none_or(|g| g.iter().any(|x| x == s.id))).map(|s| json!({ "id": s.id, "name": s.name, "langs": s.langs, "public_base": s.public_base })).collect::<Vec<_>>(),
         "pages": pages_json,
         "assets": assets_json,
         "nav": nav,
@@ -244,13 +265,13 @@ pub async fn handle_get_page(
     let site = resolve_site(&headers, &sq)?;
     let lang = require_lang(site, &sq)?;
     safe_slug(&slug)?;
-    let is_admin = is_admin_request(&headers, &state);
+    let is_admin = is_site_admin_request(&headers, &state, site);
     let db = state.db.lock();
     let page = db
         .get_website_page(site.id, &lang, &slug)
         .map_err(db_err)?
         .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Page not found"))?;
-    let (title, body_md, parent_slug, ord, updated_at, meta_description, hidden, page_kind, published_at, author_username, _redirect_to, translation_of, og_image) = page;
+    let (title, body_md, parent_slug, ord, updated_at, meta_description, hidden, page_kind, published_at, author_username, _redirect_to, translation_of, og_image, nav_title) = page;
     if hidden && !is_admin {
         return Err(error_response(StatusCode::NOT_FOUND, "Page not found"));
     }
@@ -269,6 +290,7 @@ pub async fn handle_get_page(
         "lang": lang,
         "translation_of": translation_of,
         "og_image": og_image,
+        "nav_title": nav_title,
     });
     if is_admin {
         out["author_username"] = json!(author_username);
@@ -454,6 +476,10 @@ pub struct UpsertPageRequest {
     // body image, then the site card.
     #[serde(default)]
     pub og_image: Option<String>,
+    // Short sidebar label. Omitted preserves the current one; empty falls
+    // back to the title.
+    #[serde(default)]
+    pub nav_title: Option<String>,
     // Omitted preserves the current flag (new rows: visible). A hidden post
     // is a draft: it keeps an empty publish date until it first goes live.
     #[serde(default)]
@@ -470,7 +496,8 @@ pub async fn handle_upsert_page(
     let site = resolve_site(&headers, &sq)?;
     let lang = require_lang(site, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
+    let full_admin = require_admin_full(&state, &principal).is_ok();
     safe_slug(&slug)?;
 
     let (id, url, hidden) = {
@@ -513,8 +540,14 @@ pub async fn handle_upsert_page(
             .trim()
             .to_string();
         if page_kind == "post" {
+            // A byline publishes the account's real name, so a site admin may
+            // only sign as themselves or keep the author already on the post.
+            let foreign_author = author_username != principal.username
+                && existing.as_ref().is_none_or(|r| r.9 != author_username);
             if author_username.is_empty() {
                 author_username = principal.username.clone();
+            } else if foreign_author && !full_admin {
+                return Err(error_response(StatusCode::FORBIDDEN, "Site admins can only sign posts as themselves"));
             } else if !db.user_exists(&author_username).unwrap_or(false) {
                 return Err(error_response(StatusCode::BAD_REQUEST, "Unknown author"));
             }
@@ -548,6 +581,16 @@ pub async fn handle_upsert_page(
             .unwrap_or_default()
             .trim()
             .to_string();
+        let nav_title = req
+            .nav_title
+            .clone()
+            .or_else(|| existing.as_ref().map(|r| r.13.clone()))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if nav_title.len() > 100 {
+            return Err(error_response(StatusCode::BAD_REQUEST, "nav_title must be at most 100 bytes"));
+        }
         let id = db.upsert_website_page(
             site.id,
             &lang,
@@ -563,6 +606,7 @@ pub async fn handle_upsert_page(
             "",
             &translation_of,
             &og_image,
+            &nav_title,
             Some(&principal.username),
         )
         .map_err(db_err)?;
@@ -598,7 +642,7 @@ pub async fn handle_list_page_revisions(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_slug(&slug)?;
     let db = state.db.lock();
     let rows = db.list_page_revisions(site.id, &require_lang(site, &sq)?, &slug).map_err(db_err)?;
@@ -624,7 +668,7 @@ pub async fn handle_get_page_revision(
     let site = resolve_site(&headers, &sq)?;
     let lang = require_lang(site, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_slug(&slug)?;
     let db = state.db.lock();
     let row = db
@@ -649,7 +693,7 @@ pub async fn handle_restore_page_revision(
     let site = resolve_site(&headers, &sq)?;
     let lang = require_lang(site, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_slug(&slug)?;
     let mut db = state.db.lock();
     let rev = db
@@ -659,11 +703,11 @@ pub async fn handle_restore_page_revision(
     let (title, body_md, parent_slug, ord, _captured_at, _author) = rev;
     // Preserve the current meta_description, kind, publish date and author
     // when restoring prior body/title.
-    let (existing_meta, existing_kind, existing_pub, existing_author, existing_redirect, existing_tr, existing_og) = db
+    let (existing_meta, existing_kind, existing_pub, existing_author, existing_redirect, existing_tr, existing_og, existing_nav) = db
         .get_website_page(site.id, &lang, &slug)
         .map_err(db_err)?
-        .map(|(_t, _b, _p, _o, _u, m, _h, k, pd, au, rd, tr, og)| (m, k, pd, au, rd, tr, og))
-        .unwrap_or_else(|| (String::new(), "page".to_string(), String::new(), String::new(), String::new(), String::new(), String::new()));
+        .map(|(_t, _b, _p, _o, _u, m, _h, k, pd, au, rd, tr, og, nav)| (m, k, pd, au, rd, tr, og, nav))
+        .unwrap_or_else(|| (String::new(), "page".to_string(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()));
     let new_id = db.upsert_website_page(
         site.id, &lang, &slug, &title, &body_md, parent_slug.as_deref(), ord,
         &existing_meta,
@@ -673,6 +717,7 @@ pub async fn handle_restore_page_revision(
         &existing_redirect,
         &existing_tr,
         &existing_og,
+        &existing_nav,
         Some(&principal.username),
     ).map_err(db_err)?;
     let url = if existing_kind == "post" {
@@ -700,7 +745,7 @@ pub async fn handle_list_assets_with_usage(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     let db = state.db.lock();
     let rows = db.list_website_assets_with_usage(site.id).map_err(db_err)?;
     let assets: Vec<_> = rows
@@ -741,7 +786,7 @@ pub async fn handle_rename_asset(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_filename(&file_name)?;
     let new_name = req.new_name.trim();
     safe_filename(new_name)?;
@@ -797,7 +842,7 @@ pub async fn handle_rename_page(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     let new_slug = req.new_slug.trim();
     if new_slug.is_empty() || new_slug.contains('/') || new_slug.contains('\\') || new_slug.contains('\0') {
         return Err(error_response(StatusCode::BAD_REQUEST, "Invalid slug"));
@@ -852,7 +897,7 @@ pub async fn handle_set_page_hidden(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_slug(&slug)?;
 
     let lang = require_lang(site, &sq)?;
@@ -884,7 +929,7 @@ pub async fn handle_delete_page(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_slug(&slug)?;
 
     let lang = require_lang(site, &sq)?;
@@ -910,7 +955,7 @@ pub async fn handle_upload_asset(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
 
     let mut file_name = String::new();
     let mut bytes: Vec<u8> = Vec::new();
@@ -962,7 +1007,7 @@ pub async fn handle_delete_asset(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     safe_filename(&file_name)?;
 
     let removed = {
@@ -1004,7 +1049,7 @@ pub(crate) fn seed_legal_pages(state: &Arc<AppState>) {
         let mut db = state.db.lock();
         let exists = db.get_website_page(site.id, "", slug).ok().flatten().is_some();
         if !exists {
-            match db.upsert_website_page(site.id, "", slug, title, body, None, 900, "", "page", "", "", "", "", "", None) {
+            match db.upsert_website_page(site.id, "", slug, title, body, None, 900, "", "page", "", "", "", "", "", "", None) {
                 Ok(_) => log::info!("Seeded website page '{}'", slug),
                 Err(e) => log::error!("Failed to seed website page '{}': {}", slug, e),
             }
@@ -1625,6 +1670,8 @@ pub(crate) struct PandocImage<'a> {
     pub(crate) width: Option<&'a str>,
     pub(crate) height: Option<&'a str>,
     pub(crate) classes: Vec<&'a str>,
+    /// Still frame shown before a video starts; ignored on images.
+    pub(crate) poster: Option<&'a str>,
     /// Byte length of the whole occurrence, attribute span included.
     consumed: usize,
 }
@@ -1700,6 +1747,9 @@ fn rewrite_pandoc_image_attrs(body_md: &str) -> String {
             }
             if !img.classes.is_empty() {
                 html.push_str(&format!(r#" class="{}""#, html_escape(&img.classes.join(" "))));
+            }
+            if let Some(p) = img.poster {
+                html.push_str(&format!(r#" poster="{}""#, html_escape(p)));
             }
             html.push_str(" autoplay muted loop playsinline></video>");
             return html;
@@ -1781,6 +1831,7 @@ fn scan_pandoc_image(s: &str) -> Option<PandocImage<'_>> {
     let mut classes: Vec<&str> = Vec::new();
     let mut width: Option<&str> = None;
     let mut height: Option<&str> = None;
+    let mut poster: Option<&str> = None;
     for tok in attrs.split_whitespace() {
         if let Some(c) = tok.strip_prefix('.') {
             if !c.is_empty()
@@ -1793,10 +1844,12 @@ fn scan_pandoc_image(s: &str) -> Option<PandocImage<'_>> {
             width = Some(v.trim_matches('"'));
         } else if let Some(v) = tok.strip_prefix("height=") {
             height = Some(v.trim_matches('"'));
+        } else if let Some(v) = tok.strip_prefix("poster=") {
+            poster = Some(v.trim_matches('"')).filter(|p| !p.is_empty());
         }
     }
 
-    Some(PandocImage { alt, url, width, height, classes, consumed })
+    Some(PandocImage { alt, url, width, height, classes, poster, consumed })
 }
 
 /// Render markdown body into HTML for SSR injection, with tables, footnotes,
@@ -1827,7 +1880,7 @@ pub(crate) fn render_body_html(body_md: &str) -> String {
     let clean = ammonia::Builder::default()
         .add_generic_attributes(&["class", "id"])
         .add_tags(&["video"])
-        .add_tag_attributes("video", &["src", "autoplay", "muted", "loop", "playsinline", "width", "height"])
+        .add_tag_attributes("video", &["src", "poster", "autoplay", "muted", "loop", "playsinline", "width", "height"])
         .add_tag_attributes("img", &["style"])
         .attribute_filter(|element, attribute, value| {
             if element == "img" && attribute == "style" {
@@ -2344,6 +2397,7 @@ fn site_config_script(
             "brand_logo": brand_logo,
             "brand_logo_dark": brand_logo_dark,
             "has_shop": site.has_shop,
+            "ja_inquiry": site.has_shop && crate::shop::ja_inquiry_only(state, site),
             "has_newsletter": site.has_newsletter,
             // Every newsletter runs on a subscriber list now, so any site
             // with one accepts public signups.
@@ -2408,6 +2462,7 @@ pub(crate) fn render_shell(state: &Arc<AppState>, site: &SiteConfig, lang: &str,
     let font_css = match font.as_str() {
         "mono" => "<style>:root:root{--font-body:ui-monospace,\"SF Mono\",\"Cascadia Code\",Consolas,\"Fira Code\",monospace}</style>",
         "serif" => "<style>:root:root{--font-body:ui-serif,Georgia,\"Times New Roman\",serif}</style>",
+        "inter" => INTER_FONT_HEAD,
         _ => "",
     };
     let mut html = WEBSITE_HTML
@@ -2539,13 +2594,14 @@ fn render_website(
 
     // All languages stay loaded - translation links cross the sets; rendering
     // and nav work from the request language's slice.
-    let (pages, products) = {
+    let (pages, mut products) = {
         let db = state.db.lock();
         (
             visible_pages(db.list_website_pages(site.id).unwrap_or_default()),
             if site.has_shop { db.list_products(site.id, true).unwrap_or_default() } else { Vec::new() },
         )
     };
+    crate::shop::withhold_jpy(state, site, &mut products);
     let lang_pages = pages_in_lang(&pages, &lang);
 
     // A hidden or unknown slug may be covered by the redirect map (a retired
@@ -2558,7 +2614,9 @@ fn render_website(
             db.get_website_page(site.id, &lang, s).ok().flatten().map_or(true, |r| r.6)
         };
         if hidden_or_missing && sq.edit.is_none() {
-            if let Some(to) = lookup_site_redirect(state, site, &lookup_path(post_path, s)) {
+            let key = lookup_path(post_path, s);
+            let lang_hit = if lang.is_empty() { None } else { lookup_site_redirect(state, site, &format!("/{}{}", lang, key)) };
+            if let Some(to) = lang_hit.or_else(|| lookup_site_redirect(state, site, &key)) {
                 let loc = redirect_map_location(&to, is_marketing_host(headers));
                 return (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, loc)]).into_response();
             }
@@ -2608,7 +2666,7 @@ fn render_website(
             // head, no body - the SPA shows "Page not found" to visitors.
             // The /blog/ path only serves posts.
             match row {
-                Some((t, body, _p, _o, upd, meta, false, kind, published, _au, _rd, _tr, og))
+                Some((t, body, _p, _o, upd, meta, false, kind, published, _au, _rd, _tr, og, _nav))
                     if !post_path || kind == "post" =>
                 {
                     let desc = if !meta.trim().is_empty() {
@@ -2706,7 +2764,7 @@ fn render_blog_index(
         db.get_website_page(site.id, lang, "blog").unwrap_or(None)
     };
     let (title, intro_md, updated_at, meta) = match row {
-        Some((t, body, _p, _o, upd, m, false, _k, _pd, _au, _rd, _tr, _og)) => (t, body, upd, m),
+        Some((t, body, _p, _o, upd, m, false, _k, _pd, _au, _rd, _tr, _og, _nav)) => (t, body, upd, m),
         _ => ("Blog".to_string(), String::new(), String::new(), String::new()),
     };
     let lang_pages = pages_in_lang(pages, lang);
@@ -2791,10 +2849,14 @@ fn render_blog_index(
 /// SSR body via `render_body_html` - docs bodies arrive with rooted paths
 /// already and pass through untouched.
 fn absolutize_bare_img_srcs(html: &str) -> String {
+    absolutize_bare_attr(&absolutize_bare_attr(html, "src=\""), "poster=\"")
+}
+
+fn absolutize_bare_attr(html: &str, attr: &str) -> String {
     let mut out = String::with_capacity(html.len() + 64);
     let mut i = 0;
-    while let Some(p) = html[i..].find("src=\"") {
-        let start = i + p + 5;
+    while let Some(p) = html[i..].find(attr) {
+        let start = i + p + attr.len();
         out.push_str(&html[i..start]);
         i = start;
         let Some(e) = html[start..].find('"') else { break };
@@ -3036,8 +3098,25 @@ pub const SETTING_SIDEBAR_LOGO: &str = "sidebar_logo";
 /// Top bar brand logo height in px (16-120); empty = the 28px default. The
 /// top bar itself grows to logo height + 16px when this exceeds the default.
 pub const SETTING_LOGO_HEIGHT: &str = "logo_height";
-/// Body font preset: "mono" / "serif"; empty = the compiled-in sans stack.
+/// Body font preset: "mono" / "serif" / "inter"; empty = the compiled-in sans stack.
 pub const SETTING_FONT: &str = "font";
+pub const SETTING_ACCESS_PASSWORD: &str = "access_password";
+
+/// Self-hosted Inter variable font (served from /docs/, see main.rs). The
+/// Latin slice is preloaded; Latin-ext only downloads when a page uses it.
+/// Japanese text keeps falling through to the system CJK font.
+const INTER_FONT_HEAD: &str = concat!(
+    "<link rel=\"preload\" href=\"/docs/inter-latin.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>",
+    "<style>",
+    "@font-face{font-family:\"Inter\";font-style:normal;font-weight:100 900;font-display:swap;",
+    "src:url(/docs/inter-latin.woff2) format(\"woff2-variations\");",
+    "unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}",
+    "@font-face{font-family:\"Inter\";font-style:normal;font-weight:100 900;font-display:swap;",
+    "src:url(/docs/inter-latin-ext.woff2) format(\"woff2-variations\");",
+    "unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}",
+    ":root:root{--font-body:\"Inter\",ui-sans-serif,-apple-system,BlinkMacSystemFont,\"Segoe UI\",Ubuntu,\"Helvetica Neue\",sans-serif}",
+    "</style>"
+);
 
 /// Sidebar nav config: JSON array of groups rendered between the ungrouped
 /// pages and nothing else. Items are page slugs, plus the pseudo-slugs
@@ -3345,7 +3424,7 @@ pub async fn handle_sitemap_xml(
             visible_pages(db.list_website_pages(site.id).unwrap_or_default())
         };
         let home_slug = first_default_slug(&pages_in_lang(&pages, "")).map(|s| s.to_string());
-        for (slug, _title, _parent, _ord, updated_at, _meta, _hidden, kind, _published, _author, _rd, lang, translation_of) in &pages {
+        for (slug, _title, _parent, _ord, updated_at, _meta, _hidden, kind, _published, _author, _rd, lang, translation_of, _nav) in &pages {
             let is_post_kind = kind == "post";
             // Home detection: the default home, or a translation of it.
             let is_home = if lang.is_empty() {
@@ -3434,7 +3513,7 @@ pub async fn handle_llms_txt(
     }
 
     body.push_str("## Pages\n");
-    for (slug, title, parent, _ord, _upd, meta, _hidden, kind, _published, _author, _rd, _lang, _tr) in &pages {
+    for (slug, title, parent, _ord, _upd, meta, _hidden, kind, _published, _author, _rd, _lang, _tr, _nav) in &pages {
         if kind == "post" {
             continue;
         }
@@ -3524,6 +3603,7 @@ const KNOWN_SITE_SETTING_KEYS: &[&str] = &[
     SETTING_LOGO_HEIGHT,
     SETTING_FAVICON_IMAGE,
     SETTING_FONT,
+    SETTING_ACCESS_PASSWORD,
 ];
 
 pub async fn handle_admin_get_site_settings(
@@ -3533,7 +3613,7 @@ pub async fn handle_admin_get_site_settings(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let p = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &p)?;
+    require_site_admin(&state, &p, site.id)?;
     let mut out = serde_json::Map::new();
     let db = state.db.lock();
     for k in KNOWN_SITE_SETTING_KEYS {
@@ -3560,7 +3640,8 @@ pub async fn handle_admin_put_site_settings(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let p = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &p)?;
+    require_site_admin(&state, &p, site.id)?;
+    let full_admin = require_admin_full(&state, &p).is_ok();
     for (k, v) in &req.fields {
         if !KNOWN_SITE_SETTING_KEYS.contains(&k.as_str()) {
             return Err(error_response(StatusCode::BAD_REQUEST, &format!("Unknown setting: {}", k)));
@@ -3600,9 +3681,20 @@ pub async fn handle_admin_put_site_settings(
             if !matches!(trimmed, "" | "light" | "dark") {
                 return Err(error_response(StatusCode::BAD_REQUEST, "theme_mode must be \"light\", \"dark\" or empty"));
             }
+        } else if k == SETTING_ACCESS_PASSWORD {
+            // Taking a site public or private is not a site admin's call.
+            if !full_admin {
+                return Err(error_response(StatusCode::FORBIDDEN, "Admin access required"));
+            }
+            if !trimmed.is_empty() && site.id == sites::DEFAULT_SITE_ID {
+                return Err(error_response(StatusCode::BAD_REQUEST, "The default site cannot be password protected"));
+            }
+            if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(error_response(StatusCode::BAD_REQUEST, "access_password must be at most 128 characters"));
+            }
         } else if k == SETTING_FONT {
-            if !matches!(trimmed, "" | "mono" | "serif") {
-                return Err(error_response(StatusCode::BAD_REQUEST, "font must be \"mono\", \"serif\" or empty"));
+            if !matches!(trimmed, "" | "mono" | "serif" | "inter") {
+                return Err(error_response(StatusCode::BAD_REQUEST, "font must be \"mono\", \"serif\", \"inter\" or empty"));
             }
         } else if !trimmed.is_empty() && !is_valid_analytics_id(trimmed) {
             // The remaining site settings are analytics tag IDs / labels.
@@ -3614,12 +3706,150 @@ pub async fn handle_admin_put_site_settings(
         let db = state.db.lock();
         db.set_site_setting(&sites::setting_key(site, k), trimmed).map_err(db_err)?;
     }
-    // A logo change flips the JSON-LD logo URL baked into the registry.
-    if req.fields.contains_key(SETTING_LOGO_IMAGE) || req.fields.contains_key(SETTING_LOGO_DARK_IMAGE) {
+    // A logo change flips the JSON-LD logo URL baked into the registry, which
+    // also carries the access password.
+    if [SETTING_LOGO_IMAGE, SETTING_LOGO_DARK_IMAGE, SETTING_ACCESS_PASSWORD].iter().any(|k| req.fields.contains_key(*k)) {
         sites::reload_from_db(&state.db.lock());
     }
     invalidate_page_cache();
     Ok(Json(json!({ "status": "OK" })))
+}
+
+// ---------------------------------------------------------------------------
+// Site access password
+// ---------------------------------------------------------------------------
+
+const SITE_ACCESS_MAX_AGE_SECS: u32 = 30 * 24 * 3600;
+
+const SITE_PASSWORD_PAGE: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Password required</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font:16px system-ui,sans-serif}
+form{display:flex;flex-direction:column;gap:12px;width:260px;padding:16px}
+input,button{font:inherit;padding:10px 12px;border-radius:6px;border:1px solid #8886}
+button{cursor:pointer}
+#e{color:#c0392b;min-height:1.2em;font-size:14px}
+</style></head><body>
+<form id="f"><label for="p">Password</label><input id="p" type="password" autocomplete="current-password" autofocus required><button>Enter</button><div id="e"></div></form>
+<script>
+document.getElementById('f').onsubmit = async ev => {
+    ev.preventDefault();
+    const r = await fetch('/api/v1/site-access?site={site}', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: document.getElementById('p').value }),
+    });
+    if (r.ok) location.reload();
+    else document.getElementById('e').textContent = r.status === 429 ? 'Too many attempts' : 'Wrong password';
+};
+</script></body></html>"#;
+
+/// The unlock cookie value. Keyed with the server secret and bound to the
+/// current password, so changing the password locks everyone out again.
+fn site_access_token(state: &AppState, site: &SiteConfig, password: &str) -> String {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&state.jwt_secret).expect("any key length is valid");
+    mac.update(b"susi-site-access:");
+    mac.update(site.id.as_bytes());
+    mac.update(b":");
+    mac.update(password.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn site_access_cookie(state: &AppState, site: &SiteConfig) -> header::HeaderValue {
+    format!(
+        "susi_site_{}={}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
+        site.id,
+        site_access_token(state, site, site.access_password),
+        SITE_ACCESS_MAX_AGE_SECS,
+    )
+    .parse()
+    .expect("site ids and hex are header-safe")
+}
+
+fn has_site_access_cookie(headers: &HeaderMap, state: &AppState, site: &SiteConfig) -> bool {
+    let name = format!("susi_site_{}=", site.id);
+    let expected = site_access_token(state, site, site.access_password);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().strip_prefix(name.as_str()))
+        .any(|v| crate::shop::constant_time_eq(v.as_bytes(), expected.as_bytes()))
+}
+
+/// Serve nothing of a password-protected site until the visitor has unlocked
+/// it. Both the Host site and any `?site=` are checked: handlers pick either.
+/// A site's admins pass on their session and get the cookie, so the images
+/// the dashboard loads without an Authorization header work too.
+pub async fn enforce_site_password(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/health" || path == "/api/v1/site-access" || path.starts_with("/api/v1/auth/") {
+        return next.run(req).await;
+    }
+    let mut protected: Vec<&'static SiteConfig> = Vec::new();
+    let named = Query::<Vec<(String, String)>>::try_from_uri(req.uri()).map(|q| q.0).unwrap_or_default();
+    let by_query = named.iter().filter(|(k, _)| k == "site").filter_map(|(_, id)| sites::site_by_id(id));
+    for site in sites::site_from_headers(req.headers()).into_iter().chain(by_query) {
+        if !site.access_password.is_empty() && !protected.iter().any(|s| s.id == site.id) {
+            protected.push(site);
+        }
+    }
+    let mut cookies = Vec::new();
+    for site in protected {
+        if has_site_access_cookie(req.headers(), &state, site) {
+            continue;
+        }
+        if is_site_admin_request(req.headers(), &state, site) {
+            cookies.push(site_access_cookie(&state, site));
+            continue;
+        }
+        let no_store = [(header::CACHE_CONTROL, "no-store")];
+        return if path.starts_with("/api/") {
+            (no_store, error_response(StatusCode::UNAUTHORIZED, "Site password required")).into_response()
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                no_store,
+                axum::response::Html(SITE_PASSWORD_PAGE.replace("{site}", site.id)),
+            )
+                .into_response()
+        };
+    }
+    let mut resp = next.run(req).await;
+    for c in cookies {
+        resp.headers_mut().append(header::SET_COOKIE, c);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+pub struct SiteAccessRequest {
+    password: String,
+}
+
+pub async fn handle_site_access(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Query(sq): Query<SiteQuery>,
+    Json(req): Json<SiteAccessRequest>,
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
+    check_login_rate_limit(&state, client_ip(peer, &headers))?;
+    let site = resolve_site(&headers, &sq)?;
+    let given = site_access_token(&state, site, req.password.trim());
+    let expected = site_access_token(&state, site, site.access_password);
+    if site.access_password.is_empty() || !crate::shop::constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+        return Err(error_response(StatusCode::UNAUTHORIZED, "Wrong password"));
+    }
+    Ok(([(header::SET_COOKIE, site_access_cookie(&state, site))], Json(json!({ "status": "OK" }))).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -3717,18 +3947,22 @@ pub async fn handle_admin_list_sites(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let p = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &p)?;
     let rows = {
         let db = state.db.lock();
         db.list_sites().map_err(db_err)?
     };
+    // A site admin sees only the sites they were granted.
     let sites_json: Vec<_> = rows
         .iter()
+        .filter(|(id, _)| require_site_admin(&state, &p, id).is_ok())
         .filter_map(|(id, json_str)| {
             let def: sites::SiteDef = serde_json::from_str(json_str).ok()?;
             Some(json!({ "id": id, "is_default": id == sites::DEFAULT_SITE_ID, "def": def }))
         })
         .collect();
+    if sites_json.is_empty() {
+        return Err(error_response(StatusCode::FORBIDDEN, "Admin access required"));
+    }
     Ok(Json(json!({ "sites": sites_json })))
 }
 
@@ -3809,8 +4043,8 @@ fn normalize_redirect_path(path: &str) -> String {
     p
 }
 
-/// The redirect-map key for a page's own address. The lookup is language-
-/// agnostic (nginx strips the /{lang}/ prefix), so no prefix here either.
+/// The redirect-map key for a page's own address, without a language prefix.
+/// Translations try the /{lang}-prefixed key first, then fall back to this.
 fn lookup_path(is_post: bool, slug: &str) -> String {
     if is_post { format!("/blog/{}", slug) } else { format!("/{}", slug) }
 }
@@ -3920,7 +4154,7 @@ pub async fn handle_list_redirects(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     let rows = {
         let db = state.db.lock();
         db.list_site_redirects(site.id).map_err(db_err)?
@@ -3948,7 +4182,7 @@ pub async fn handle_upsert_redirect(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     let (from, to) = validate_redirect_pair(&req.from_path, &req.to_path)?;
     {
         let db = state.db.lock();
@@ -3965,7 +4199,7 @@ pub async fn handle_delete_redirect(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_site_admin(&state, &principal, site.id)?;
     let removed = {
         let db = state.db.lock();
         db.delete_site_redirect(site.id, id).map_err(db_err)?
@@ -4040,6 +4274,9 @@ pub struct ImportPageEntry {
     /// For a translated page: the default-language slug it mirrors.
     #[serde(default)]
     pub translation_of: String,
+    /// Short sidebar label (empty = the title).
+    #[serde(default)]
+    pub nav_title: String,
 }
 
 pub async fn handle_import_pages(
@@ -4120,6 +4357,7 @@ pub async fn handle_import_pages(
         redirect_to: String,
         lang: String,
         translation_of: String,
+        nav_title: String,
     }
     let mut rows: Vec<ImportRow> = Vec::with_capacity(page_bodies.len());
     for (slug, body) in page_bodies {
@@ -4179,6 +4417,7 @@ pub async fn handle_import_pages(
             redirect_to,
             lang: entry.lang,
             translation_of: entry.translation_of,
+            nav_title: entry.nav_title.trim().to_string(),
         });
     }
 
@@ -4201,6 +4440,7 @@ pub async fn handle_import_pages(
                 "",
                 &r.translation_of,
                 "",
+                &r.nav_title,
                 Some(&principal.username),
             )
             .map_err(db_err)?;
@@ -4316,7 +4556,7 @@ pub async fn handle_indexnow_key_file(
 /// the network request runs in a background task. Silently no-ops when there's
 /// no key (e.g., DB error during bootstrap).
 pub fn ping_indexnow(state: &Arc<AppState>, site: &SiteConfig, urls: Vec<String>) {
-    if urls.is_empty() { return; }
+    if urls.is_empty() || !site.access_password.is_empty() { return; }
     let Some(key) = get_or_create_indexnow_key(state, site) else { return };
     let host = site.public_base
         .trim_start_matches("https://")
@@ -4454,6 +4694,21 @@ mod tests {
             assert!(html.contains(attr), "{attr} stripped: {html}");
         }
         assert!(!html.contains("<img"), "{html}");
+    }
+
+    #[test]
+    fn video_poster_attr_survives_and_is_absolutized() {
+        let html = render_body_html("![](hero.mp4){poster=hero.jpg width=1200px}
+");
+        assert!(html.contains(r#"poster="/api/v1/website/assets/hero.jpg""#), "{html}");
+        assert!(html.contains(r#"src="/api/v1/website/assets/hero.mp4""#), "{html}");
+        assert!(html.contains(r#"width="1200px""#), "{html}");
+        let html = render_body_html("![](hero.mp4){poster=/static/p.png}
+");
+        assert!(html.contains(r#"poster="/static/p.png""#), "{html}");
+        let html = render_body_html("![x](a.png){poster=b.jpg}
+");
+        assert!(!html.contains("poster"), "{html}");
     }
 
     #[test]

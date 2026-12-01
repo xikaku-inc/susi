@@ -346,8 +346,15 @@ body.no-topbar.has-bg .page-scroll { top: 0; }
 .EasyMDEContainer .editor-preview-side div.grid {
     display: grid;
     grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
-    gap: 28px; align-items: start; margin: 16px 0;
+    gap: 8px 28px; align-items: start; margin: 16px 0;
 }
+/* Captions hug their photo; the item spacing goes above each photo row. */
+.content div.grid > div:has(img),
+.EasyMDEContainer .editor-preview div.grid > div:has(img),
+.EasyMDEContainer .editor-preview-side div.grid > div:has(img) { margin-top: 20px; }
+.content div.grid:has(> div:first-child img),
+.EasyMDEContainer .editor-preview div.grid:has(> div:first-child img),
+.EasyMDEContainer .editor-preview-side div.grid:has(> div:first-child img) { margin-top: -4px; }
 div.grid.cols-3 { --cols: 3; }
 div.grid.cols-4 { --cols: 4; }
 div.grid.cols-5 { --cols: 5; }
@@ -363,8 +370,6 @@ div.grid.cols-6 { --cols: 6; }
     .content div.grid.people.cols-4 > div:nth-child(4n+2) { order: 1; }
     .content div.grid.people.cols-4 > div:nth-child(4n+3) { order: 2; }
     .content div.grid.people.cols-4 > div:nth-child(4n) { order: 3; }
-    .content div.grid.people > div:has(img) { margin-top: 14px; }
-    .content div.grid.people > div:first-child { margin-top: 0; }
 }
 @media (max-width: 640px) {
     .content div.grid.cols-2 { grid-template-columns: 1fr; }
@@ -393,6 +398,7 @@ div.grid.cols-6 { --cols: 6; }
 .EasyMDEContainer .editor-preview-side img.no-radius { border-radius: 0; }
 .content hr { border: none; border-top: 1px solid var(--border); margin: 22px 0; }
 .content td img, .content th img, .content div.grid img { display: inline-block; margin: 0; }
+.content div.grid img { vertical-align: top; }
 .content h1, .content h2, .content h3, .content h4 { scroll-margin-top: 72px; }
 
 .meta {
@@ -1020,6 +1026,10 @@ const L10N = {
         'Online Shop': 'オンラインショップ',
         'Support': 'サポート', 'Documentation': 'ドキュメント',
         'Customer Area': 'カスタマーエリア',
+        'Shipping to the United States or Canada?': '米国・カナダへの配送をご希望ですか？',
+        'Order from the Xikaku store.': 'Xikakuストアでご注文ください。',
+        'Orders within Japan are handled by our local distributor.': '日本国内のご注文は、販売代理店を通じて承っております。',
+        'Contact us': 'お問い合わせ',
         'Thanks - your message is on its way.': 'お問い合わせありがとうございます。メッセージを送信しました。',
         'show email': 'メールを表示',
         // Shop storefront chrome.
@@ -1104,7 +1114,7 @@ function previewPageLink(u) {
         brand.textContent = SITE.name;
     }
     // No shop (or a paused one): no cart button.
-    if (!SITE.has_shop) {
+    if (!SITE.has_shop || (SITE.ja_inquiry && SITE.lang === 'ja')) {
         const cartBtn = document.getElementById('btnCart');
         if (cartBtn) cartBtn.style.display = 'none';
     }
@@ -1277,7 +1287,8 @@ async function resolveAdminStatus() {
         const r = await fetch('/api/v1/auth/status', { headers: { 'Authorization': 'Bearer ' + authToken() }});
         if (r.ok) {
             const d = await r.json();
-            isAdmin = (d.role === 'admin' || d.role === 'owner');
+            isAdmin = d.role === 'admin' || d.role === 'owner'
+                || (d.role === 'site_admin' && (d.admin_sites || []).includes(SITE.id));
         } else if (r.status === 401) {
             localStorage.removeItem('auth_token');
             isAdmin = false;
@@ -1413,6 +1424,8 @@ function renderInline(s) {
             if (h) extra += ' height="' + h[1] + '"';
             const classes = [...attrs.matchAll(/\.([A-Za-z][\w-]*)/g)].map(m => m[1]);
             if (classes.length) extra += ' class="' + classes.join(' ') + '"';
+            const p = isVideo && attrs.match(/\bposter\s*=\s*"?([^\s"}]+)/i);
+            if (p) extra += ' poster="' + resolveAssetUrl(p[1]) + '"';
         }
         if (isVideo) {
             return '<video src="' + resolveAssetUrl(url) + '"' + extra
@@ -1754,7 +1767,7 @@ function renderSidebarItem(p, isHead, hasChildren, expanded) {
     const cls = (p.slug === currentSlug ? 'active' : '') + (isHead ? ' section-head' : '');
     const chev = hasChildren ? '<span class="chev">' + (expanded ? '▼' : '▶') + '</span>' : '';
     return '<a class="' + cls + '" href="' + pageHref(p.slug) + '">'
-        + chev + escHtml(p.title) + '</a>';
+        + chev + escHtml(p.nav_title || p.title) + '</a>';
 }
 
 function renderEmptyState(msg) {
@@ -2095,6 +2108,7 @@ function renderEditor() {
     const body = d ? d.body_md : (currentPage.body_md || '');
     const metaDesc = d ? d.meta_description : (currentPage.meta_description || '');
     const ogImage = d ? (d.og_image || '') : (currentPage.og_image || '');
+    const navTitle = d ? (d.nav_title || '') : (currentPage.nav_title || '');
     const slugVal = d ? d.slug : currentSlug;
     const isPost = (d ? d.page_kind : currentPage.page_kind) === 'post';
     const published = d ? (d.published_at || '') : (currentPage.published_at || '');
@@ -2123,6 +2137,7 @@ function renderEditor() {
             : '') +
         '<div class="edit-meta-row">' +
             '<label>Title</label><input id="editTitle" type="text" style="flex:1;min-width:200px;">' +
+            '<label title="Short label for the sidebar. Empty = the title.">Menu label</label><input id="editNavTitle" type="text" maxlength="100" style="width:160px;">' +
             '<label>Slug</label><input id="editSlug" type="text" style="width:160px;">' +
             '<label>Kind</label><select id="editKind" onchange="switchKind(this.value)">' +
                 '<option value="page"' + (isPost ? '' : ' selected') + '>Page</option>' +
@@ -2167,6 +2182,7 @@ function renderEditor() {
     }
     document.getElementById('editMetaDesc').value = metaDesc;
     document.getElementById('editOgImage').value = ogImage;
+    document.getElementById('editNavTitle').value = navTitle;
     // The plain textarea carries the body too, so a failed editor load
     // still shows (and autosaves) the content instead of an empty box.
     document.getElementById('editBody').value = body;
@@ -2363,6 +2379,7 @@ function editorValues() {
     if (previewMode && editDraft) return editDraft;
     const metaDescEl = document.getElementById('editMetaDesc');
     const ogImageEl = document.getElementById('editOgImage');
+    const navTitleEl = document.getElementById('editNavTitle');
     // Posts render a date input instead of parent/order controls.
     const parentEl = document.getElementById('editParent');
     const ordEl = document.getElementById('editOrd');
@@ -2376,6 +2393,7 @@ function editorValues() {
         body_md: easymde ? easymde.value() : document.getElementById('editBody').value,
         meta_description: metaDescEl ? metaDescEl.value.trim() : '',
         og_image: ogImageEl ? ogImageEl.value.trim() : ((currentPage && currentPage.og_image) || ''),
+        nav_title: navTitleEl ? navTitleEl.value.trim() : ((currentPage && currentPage.nav_title) || ''),
         slug: document.getElementById('editSlug').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
         page_kind: kindEl ? kindEl.value : ((currentPage && currentPage.page_kind) || 'page'),
         published_at: publishedEl ? publishedEl.value : ((currentPage && currentPage.published_at) || ''),
@@ -2461,7 +2479,7 @@ async function savePage(publish) {
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + authToken() },
         body: JSON.stringify({
             title, body_md, parent_slug: parent || null, ord, meta_description,
-            og_image: v.og_image,
+            og_image: v.og_image, nav_title: v.nav_title,
             page_kind: v.page_kind, published_at: v.published_at,
             author_username: v.author_username,
             hidden: publish ? false : undefined,
@@ -3107,6 +3125,17 @@ function shopPrice(p) {
     if (LANG === 'ja' && p.price_jpy > 0) return { amount: p.price_jpy, currency: 'jpy' };
     return { amount: p.price_cents, currency: p.currency };
 }
+// An inquiry-only Japanese storefront shows no prices and has no cart.
+const SHOP_INQUIRY = LANG === 'ja' && !!SITE.ja_inquiry;
+function shopPriceLabel(p) {
+    if (SHOP_INQUIRY) return t('Contact us');
+    const pr = shopPrice(p);
+    return shopFmtMoney(pr.amount, pr.currency);
+}
+function contactHref() {
+    const tr = LANG && pages.find(p => (p.lang || '') === LANG && p.translation_of === 'contact');
+    return pageHref(tr ? tr.slug : 'contact');
+}
 function shopTitle(p) { return (LANG === 'ja' && p.title_ja) ? p.title_ja : p.title; }
 function shopDesc(p) { return (LANG === 'ja' && p.description_md_ja) ? p.description_md_ja : p.description_md; }
 
@@ -3300,6 +3329,27 @@ async function loadShopProducts() {
 }
 
 // ---- Shop renderers ----
+// The US and Canada are served by the Xikaku store, so they are absent from
+// this shop's destination list. Point those visitors across instead of
+// letting them reach the country picker and find no match.
+function northAmericaNotice(margin) {
+    if (SITE.id !== 'lpr') return '';
+    return '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin:' + (margin || '0 0 24px') + ';">'
+        + escHtml(t('Shipping to the United States or Canada?')) + ' '
+        + '<a href="https://xikaku.com/shop" rel="noopener">' + escHtml(t('Order from the Xikaku store.')) + '</a>'
+        + '</div>';
+}
+
+// Japan is served through the distributor while the storefront is
+// inquiry-only; shown in every language.
+function japanNotice(margin) {
+    if (!SITE.ja_inquiry) return '';
+    return '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin:' + (margin || '0 0 24px') + ';">'
+        + escHtml(t('Orders within Japan are handled by our local distributor.')) + ' '
+        + '<a href="' + escHtml(contactHref()) + '">' + escHtml(t('Contact us')) + '</a>'
+        + '</div>';
+}
+
 function renderShopGrid() {
     currentSlug = '__shop__';
     const c = document.getElementById('content');
@@ -3312,16 +3362,15 @@ function renderShopGrid() {
         return;
     }
     const cards = shopProducts.map(p => {
-        const pr = shopPrice(p);
         const img = p.image_url ? '<img src="' + escHtml(p.image_url) + '" alt="">' : '<div>' + escHtml(t('no image')) + '</div>';
         return '<a class="shop-card" href="' + shopHref('/' + encodeURIComponent(p.sku)) + '">'
             + '<div class="shop-card-img">' + img + '</div>'
             + '<div class="shop-card-body">'
             +   '<div class="shop-card-title">' + escHtml(shopTitle(p)) + '</div>'
-            +   '<div class="shop-card-price">' + escHtml(shopFmtMoney(pr.amount, pr.currency)) + '</div>'
-            +   '<div class="shop-card-actions">'
+            +   '<div class="shop-card-price">' + escHtml(shopPriceLabel(p)) + '</div>'
+            +   (SHOP_INQUIRY ? '' : '<div class="shop-card-actions">'
             +     '<button class="btn primary" onclick="event.stopPropagation();event.preventDefault();addToCart(\'' + escHtml(p.sku) + '\', 1)">' + escHtml(t('Add to cart')) + '</button>'
-            +   '</div>'
+            +   '</div>')
             + '</div>'
             + '</a>';
     }).join('');
@@ -3331,7 +3380,9 @@ function renderShopGrid() {
             ? 'Order Xikaku sensors directly. Shipped from our Los Angeles office.'
             : 'Order ' + SITE.name + ' products directly.');
     c.innerHTML = '<h1>' + escHtml(t('Shop')) + '</h1>'
-        + '<p style="color:var(--text2);">' + escHtml(intro) + '</p>'
+        + (SHOP_INQUIRY ? '' : '<p style="color:var(--text2);">' + escHtml(intro) + '</p>')
+        + northAmericaNotice()
+        + japanNotice()
         + '<div class="shop-grid">' + cards + '</div>';
 }
 
@@ -3347,7 +3398,6 @@ function renderShopDetail(sku) {
     }
     document.title = shopTitle(p) + ' - ' + SITE.name;
     renderSidebar();
-    const pr = shopPrice(p);
     const img = p.image_url ? '<img src="' + escHtml(p.image_url) + '" alt="">' : escHtml(t('no image'));
     const desc = renderMarkdown(shopDesc(p) || '');
     c.innerHTML =
@@ -3356,12 +3406,16 @@ function renderShopDetail(sku) {
         +   '<div class="shop-detail-img">' + img + '</div>'
         +   '<div>'
         +     '<h1 style="margin-top:0;">' + escHtml(shopTitle(p)) + '</h1>'
-        +     '<p style="font-size:18px;color:var(--text1);margin:0 0 16px;">' + escHtml(shopFmtMoney(pr.amount, pr.currency)) + '</p>'
+        +     (SHOP_INQUIRY ? '' : '<p style="font-size:18px;color:var(--text1);margin:0 0 16px;">' + escHtml(shopPriceLabel(p)) + '</p>')
         +     '<div class="content">' + desc + '</div>'
         +     '<div class="shop-detail-buy">'
-        +       '<input id="detailQty" type="number" min="1" value="1">'
-        +       '<button class="btn primary" onclick="addToCart(\'' + escHtml(p.sku) + '\', document.getElementById(\'detailQty\').value)">' + escHtml(t('Add to cart')) + '</button>'
+        +     (SHOP_INQUIRY
+                ? '<a class="btn primary" href="' + escHtml(contactHref()) + '">' + escHtml(t('Contact us')) + '</a>'
+                : '<input id="detailQty" type="number" min="1" value="1">'
+        +       '<button class="btn primary" onclick="addToCart(\'' + escHtml(p.sku) + '\', document.getElementById(\'detailQty\').value)">' + escHtml(t('Add to cart')) + '</button>')
         +     '</div>'
+        +     northAmericaNotice('24px 0 0')
+        +     japanNotice('24px 0 0')
         +   '</div>'
         + '</div>';
 }
@@ -3418,13 +3472,12 @@ function injectBuyCallout(slug) {
     const c = document.getElementById('content');
     if (!c) return;
     const cards = matches.map(p => {
-        const pr = shopPrice(p);
         const img = p.image_url ? '<img src="' + escHtml(p.image_url) + '" alt="">' : '';
         return '<a class="buy-card" href="' + shopHref('/' + encodeURIComponent(p.sku)) + '">'
             + '<div class="buy-card-img">' + img + '</div>'
             + '<div class="buy-card-body">'
             +   '<div class="buy-card-title">' + escHtml(shopTitle(p)) + '</div>'
-            +   '<div class="buy-card-price">' + escHtml(shopFmtMoney(pr.amount, pr.currency)) + '</div>'
+            +   '<div class="buy-card-price">' + escHtml(shopPriceLabel(p)) + '</div>'
             + '</div>'
             + '</a>';
     }).join('');
