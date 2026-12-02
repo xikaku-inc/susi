@@ -691,6 +691,25 @@ impl LicenseDb {
             );
             CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(username);
 
+            -- OAuth clients registered by MCP hosts, and the grants they hold.
+            CREATE TABLE IF NOT EXISTS oauth_clients (
+                client_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                redirect_uris TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS oauth_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                token_version INTEGER NOT NULL,
+                access_hash TEXT NOT NULL UNIQUE,
+                refresh_hash TEXT NOT NULL UNIQUE,
+                access_expires_at TEXT NOT NULL,
+                refresh_expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS shop_products (
                 site            TEXT NOT NULL DEFAULT 'xikaku',
                 sku             TEXT NOT NULL,
@@ -1954,6 +1973,7 @@ mod devices;
 mod login_tokens;
 mod backup_codes;
 mod api_tokens;
+mod oauth;
 mod workspaces;
 mod workspace_members;
 mod federation;

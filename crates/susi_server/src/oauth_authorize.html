@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect to FusionHub</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 420px; margin: 80px auto; padding: 0 20px; color: #1a1d23; line-height: 1.55; font-size: 14px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 14px; }
+p { margin: 0 0 14px; }
+.row { display: flex; gap: 10px; margin-top: 24px; }
+button, a.button { font: inherit; padding: 9px 18px; border-radius: 6px; border: 1px solid #c9ced6; background: #fff; color: #1a1d23; cursor: pointer; text-decoration: none; }
+button.primary, a.button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+[hidden] { display: none !important; }
+#error { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>Connect __CLIENT__ to FusionHub</h1>
+<p>__HOST__</p>
+<p id="who" hidden></p>
+<p id="error" hidden></p>
+<div class="row">
+  <button id="allow" class="primary" hidden>Allow</button>
+  <a id="signin" class="button primary" href="/" target="_blank" rel="noopener" hidden>Sign in</a>
+  <button id="deny">Cancel</button>
+</div>
+<script>
+const params = Object.fromEntries(new URLSearchParams(location.search));
+const el = id => document.getElementById(id);
+const token = () => localStorage.getItem('auth_token') || '';
+
+async function refresh() {
+    let user = '';
+    if (token()) {
+        const r = await fetch('/api/v1/auth/status', { headers: { Authorization: 'Bearer ' + token() } });
+        if (r.ok) user = (await r.json()).username;
+    }
+    el('who').textContent = 'Signed in as ' + user;
+    el('who').hidden = el('allow').hidden = !user;
+    el('signin').hidden = !!user;
+}
+
+el('allow').onclick = async () => {
+    const r = await fetch('/api/v1/oauth/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+        body: JSON.stringify(params),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) { location.href = data.redirect; return; }
+    el('error').textContent = data.error || 'Request failed';
+    el('error').hidden = false;
+    refresh();
+};
+
+el('deny').onclick = () => {
+    const u = new URL(params.redirect_uri);
+    u.searchParams.set('error', 'access_denied');
+    if (params.state) u.searchParams.set('state', params.state);
+    location.href = u;
+};
+
+window.addEventListener('storage', refresh);
+window.addEventListener('focus', refresh);
+refresh();
+</script>
+</body>
+</html>

@@ -738,6 +738,25 @@ Operational consequences:
 - For day-to-day admin work in the browser, use a JWT login - TOTP is enforced on every admin endpoint that uses a JWT principal.
 - Limit API tokens to the smallest set of users that need them, and audit `/api/v1/auth/api-tokens/all` periodically (admin-only).
 
+### MCP relay
+
+Susi relays Model Context Protocol calls to FusionHub instances, so an MCP client (Claude) can reach a hub that has no public address.
+
+| Path | Purpose |
+|------|---------|
+| `GET /api/v1/mcp/hub?id=&label=` | WebSocket a hub opens with its session token; requests arrive as `{"id", "message"}` frames and are answered the same way |
+| `POST /mcp` | MCP endpoint (Streamable HTTP, stateless) for clients holding an OAuth access token |
+| `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | Discovery metadata |
+| `POST /oauth/register` | Dynamic client registration (public clients; redirect URIs must be HTTPS or loopback HTTP) |
+| `GET /oauth/authorize` | Consent page, approved with the browser's dashboard session |
+| `POST /oauth/token` | Authorization code (PKCE S256) and refresh token grants |
+
+- A client reaches only the hubs connected under its own account. `list_hubs` / `select_hub` choose between several.
+- Access tokens last one hour, refresh tokens 90 days and rotate on use. Both are SHA-256-hashed at rest and die with a password change or reset.
+- Hub connections are held in memory, so the relay assumes a single server process. A hub is dropped when its session is revoked.
+- `SUSI_MAGIC_LINK_BASE_URL` must be the public URL: it is the OAuth issuer and resource identifier.
+- nginx must forward the WebSocket upgrade for `/api/v1/mcp/hub` and allow long requests on `/mcp` (see `nginx/susi.lp-research.com.conf`).
+
 ### Activate a license
 
 ```bash
