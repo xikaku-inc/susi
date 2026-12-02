@@ -1124,7 +1124,7 @@ fn confirmation_vars(
     // can verify both at a glance.
     let mut addresses = String::new();
     for (title, block) in [
-        (tr(lang, "Ship to"), address_block_text(obj.get("shipping_details"), name)),
+        (tr(lang, "Ship to"), address_block_text(shipping_details(&obj), name)),
         (tr(lang, "Bill to"), address_block_text(obj.get("customer_details"), name)),
     ] {
         if !block.is_empty() {
@@ -1238,6 +1238,13 @@ fn build_customer_confirmation(
     (subject, crate::email_md::apply_template(&tpl, &vars))
 }
 
+/// Return the shipping details of a Checkout Session. Stripe API 2025-03-31
+/// moved them from `shipping_details` to `collected_information.shipping_details`.
+pub(crate) fn shipping_details(obj: &Value) -> Option<&Value> {
+    [obj.pointer("/collected_information/shipping_details"), obj.get("shipping_details")]
+        .into_iter().flatten().find(|v| !v.is_null())
+}
+
 /// Plain-text equivalent of `address_block_html`, joining lines with `\n`.
 fn address_block_text(details: Option<&Value>, fallback_name: &str) -> String {
     let Some(s) = details else { return String::new() };
@@ -1322,7 +1329,7 @@ async fn persist_order_from_event(
 
     // shipping_details is preferred (delivery address). Fall back to the
     // billing address from customer_details when shipping wasn't collected.
-    let ship_to = obj.get("shipping_details")
+    let ship_to = shipping_details(obj)
         .or_else(|| obj.get("customer_details"))
         .cloned()
         .unwrap_or(Value::Null);
@@ -1375,7 +1382,7 @@ fn format_order_summary(event: &Value, line_items: &[Value], order_id: Option<i6
 
     // Always render ship-to and bill-to as separate sections so the operator
     // sees both - even when they match - and can spot a mismatch instantly.
-    let ship_text = address_block_text(obj.get("shipping_details"), name);
+    let ship_text = address_block_text(shipping_details(&obj), name);
     let bill_text = address_block_text(obj.get("customer_details"), name);
     if ship_text.is_empty() && bill_text.is_empty() {
         out.push_str("\n(no address on session)\n");
@@ -2185,7 +2192,7 @@ fn sample_order_event(lang: &str) -> (Value, Vec<Value>) {
         "amount_total": total, "amount_subtotal": sub,
         "total_details": { "amount_shipping": ship, "amount_tax": tax },
         "customer_details": { "name": "Taro Test", "email": "customer@example.com", "address": addr },
-        "shipping_details": { "name": "Taro Test", "address": addr },
+        "collected_information": { "shipping_details": { "name": "Taro Test", "address": addr } },
     }}});
     let items = vec![json!({
         "quantity": 1, "description": "LPMS-B2 - Wireless 9-Axis IMU (Bluetooth)",

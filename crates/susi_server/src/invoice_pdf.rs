@@ -89,7 +89,7 @@ pub fn generate(
     let date_str = date.format("%B %-d, %Y").to_string();
 
     let bill_to = address_block(obj.get("customer_details"), true);
-    let ship_to = address_block(obj.get("shipping_details"), false);
+    let ship_to = address_block(crate::shop::shipping_details(&obj), false);
 
     let (doc, page1, layer1) = PdfDocument::new(
         format!("Invoice {}", invoice_number),
@@ -401,6 +401,12 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         let bytes = generate("Xikaku, Inc.", &lines, LOGO, "XK-0007", &event, &line_items, &invoice)
             .expect("generate");
+        // Accept both the legacy and the 2025-03-31+ Stripe payload shape.
+        let obj = &event["data"]["object"];
+        let moved = json!({ "collected_information": { "shipping_details": obj["shipping_details"] } });
+        let legacy = address_block(crate::shop::shipping_details(obj), false);
+        assert_eq!(legacy.len(), 5);
+        assert_eq!(address_block(crate::shop::shipping_details(&moved), false), legacy);
         let out = std::env::temp_dir().join("sample-invoice.pdf");
         std::fs::write(&out, &bytes).unwrap();
         eprintln!("wrote {} ({} bytes)", out.display(), bytes.len());
