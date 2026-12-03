@@ -1458,6 +1458,71 @@ fn test_product_scoped_docs_flow() {
     assert_eq!(resp.status().as_u16(), 409, "product with releases must not delete");
 }
 
+/// The feature catalog is seeded with the defaults, and admins can add, edit
+/// and remove entries; a removal does not strip the feature from licenses.
+#[test]
+fn test_feature_catalog_crud() {
+    let server = TestServer::start();
+    let token = server.admin_token();
+    let http = server.http();
+    let url = format!("{}/features", server.api_url);
+    let ids = || -> Vec<String> {
+        http.get(&url).send().expect("list features").json::<Value>().unwrap()
+            .as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect()
+    };
+
+    assert_eq!(ids(), ["imu_optical_fusion", "vehicular_fusion", "differential_imu_fusion", "varjo_hmd"]);
+
+    // Writes are admin-only.
+    let resp = http.post(&url).json(&json!({ "id": "robotics", "label": "Robotics" })).send().unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+
+    let resp = http.post(&url).bearer_auth(&token)
+        .json(&json!({ "id": "robotics", "label": "Robotics", "description": "Robot arm nodes" }))
+        .send().unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "create: {}", resp.text().unwrap_or_default());
+    assert_eq!(ids().last().unwrap(), "robotics");
+
+    for (body, status) in [
+        (json!({ "id": "robotics", "label": "Again" }), 409),
+        (json!({ "id": "Bad Id", "label": "Bad" }), 400),
+        (json!({ "id": "no_label", "label": " " }), 400),
+    ] {
+        let resp = http.post(&url).bearer_auth(&token).json(&body).send().unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{}", body);
+    }
+
+    let resp = http.put(format!("{}/robotics", url)).bearer_auth(&token)
+        .json(&json!({ "label": "Robotics Suite", "description": "LeRobot" }))
+        .send().unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let list = http.get(&url).send().unwrap().json::<Value>().unwrap();
+    let robotics = list.as_array().unwrap().iter().find(|f| f["id"] == "robotics").unwrap();
+    assert_eq!(robotics["label"], "Robotics Suite");
+    assert_eq!(robotics["description"], "LeRobot");
+
+    let resp = http.put(format!("{}/missing", url)).bearer_auth(&token)
+        .json(&json!({ "label": "X" })).send().unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+
+    // A license keeps a feature after it leaves the catalog.
+    let resp = http.post(format!("{}/licenses", server.api_url)).bearer_auth(&token)
+        .json(&json!({ "customer": "Robo Corp", "days": 30, "features": ["robotics"] }))
+        .send().unwrap();
+    assert_eq!(resp.status().as_u16(), 201);
+    let key = resp.json::<Value>().unwrap()["license_key"].as_str().unwrap().to_string();
+
+    for (id, status) in [("robotics", 200), ("robotics", 404), ("varjo_hmd", 200)] {
+        let resp = http.delete(format!("{}/{}", url, id)).bearer_auth(&token).send().unwrap();
+        assert_eq!(resp.status().as_u16(), status, "delete {}", id);
+    }
+    assert_eq!(ids(), ["imu_optical_fusion", "vehicular_fusion", "differential_imu_fusion"]);
+
+    let lic = http.get(format!("{}/licenses/{}", server.api_url, key)).bearer_auth(&token)
+        .send().unwrap().json::<Value>().unwrap();
+    assert_eq!(lic["features"], json!(["robotics"]));
+}
+
 /// A product-docs page saved with hidden=true is a draft: admin-only through
 /// the API and the SSR path, absent from the sitemap and llms-full, carried
 /// into a new release as a draft, and public once saved with hidden=false.

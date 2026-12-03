@@ -579,7 +579,9 @@ The remainder of this section documents the licensing API and authentication. Se
 | `POST` | `/api/v1/verify` | Public | Verify a license and renew its lease (heartbeat) |
 | `POST` | `/api/v1/deactivate` | Public | Remove a machine activation (no tombstone) |
 | `GET` | `/api/v1/licenses/{key}/status` | Public | Lightweight status probe; the key in the path is the credential |
-| `GET` | `/api/v1/features` | Public | Static list of feature flags with labels |
+| `GET` | `/api/v1/features` | Public | Feature catalog offered when creating or editing a license (`id`, `label`, `description`) |
+| `POST` | `/api/v1/features` | Admin | Add a feature to the catalog (`id`, `label`, `description`) |
+| `PUT` / `DELETE` | `/api/v1/features/{id}` | Admin | Update `label` / `description`, or remove the feature from the catalog (existing licenses keep it) |
 | `GET` | `/api/v1/licenses` | Admin | List all licenses, including assigned portal users |
 | `POST` | `/api/v1/licenses` | Admin | Create a license (`customer`, `product`, `days` / `expires` / `perpetual`, `features`, `max_machines`, `lease_duration_hours`, `lease_grace_hours`, `require_signed_binary`, `assign_to[]`) |
 | `GET` / `PUT` / `DELETE` | `/api/v1/licenses/{key}` | Admin | Get / update / delete. `PUT` takes any subset of `customer`, `product`, `expires` (`YYYY-MM-DD` or `"perpetual"`), `features`, `max_machines`, `lease_duration_hours`, `lease_grace_hours`, `require_signed_binary` |

@@ -1172,6 +1172,35 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
     </div>
 </div><!-- /page-products -->
 
+<!-- License features page -->
+<div id="page-features" class="dash-page">
+    <div style="margin-top:32px;">
+        <div style="margin-bottom:20px;">
+            <h2 style="font-size:16px;font-weight:600;">License Features</h2>
+        </div>
+        <div class="card" style="margin-bottom:20px;">
+            <div style="padding:16px;display:grid;grid-template-columns:200px 1fr 1.6fr auto;gap:12px;align-items:end;">
+                <div>
+                    <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;">ID</label>
+                    <input type="text" id="newFeatureId" autocomplete="off" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;">Label</label>
+                    <input type="text" id="newFeatureLabel" autocomplete="off" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;">Description</label>
+                    <input type="text" id="newFeatureDesc" autocomplete="off" style="width:100%;">
+                </div>
+                <button onclick="createFeature()">Add</button>
+            </div>
+        </div>
+        <div class="card">
+            <div id="featuresContainer" style="padding:16px;color:var(--text2);font-size:13px;">Loading...</div>
+        </div>
+    </div>
+</div><!-- /page-features -->
+
 <!-- Licenses page -->
 <div id="page-licenses" class="dash-page">
     <div id="adminLicenseTableSection">
@@ -3227,6 +3256,7 @@ function renderNav() {
         { page: 'tickets', label: 'Tickets', href: '#/tickets', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'newsletter', label: 'Newsletter', href: '#/newsletter', show: !!authToken && isOwner, group: 'admin' },
         { page: 'products', label: 'Products', href: '#/products', show: !!authToken && isAdmin, group: 'admin' },
+        { page: 'features', label: 'License Features', href: '#/features', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'website', label: 'Website', href: '#/website', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'shop', label: 'Shop', href: '#/shop', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'emails', label: 'Emails', href: '#/emails', show: !!authToken && isAdmin, group: 'admin' },
@@ -4092,7 +4122,8 @@ function startEditLicense() {
         expiresInput.value = '';
     }
     const container = document.getElementById('editFeaturesContainer');
-    container.innerHTML = '<table>' + availableFeatures.map(f =>
+    const retired = lic.features.filter(id => !availableFeatures.some(f => f.id === id)).map(id => ({ id, label: id }));
+    container.innerHTML = '<table>' + availableFeatures.concat(retired).map(f =>
         '<tr onclick="this.querySelector(\'input\').click()">' +
         '<td><input type="checkbox" value="' + esc(f.id) + '"' + (lic.features.includes(f.id) ? ' checked' : '') + ' onclick="event.stopPropagation()"></td>' +
         '<td>' + esc(f.label) + '</td>' +
@@ -4213,6 +4244,7 @@ async function loadFeatures() {
         const resp = await fetch(API + '/features');
         if (resp.ok) availableFeatures = await resp.json();
     } catch (e) {}
+    renderFeatureCatalog();
     const container = document.getElementById('createFeaturesContainer');
     if (availableFeatures.length === 0) {
         container.innerHTML = '<span style="color:var(--text2);font-size:12px">No features available</span>';
@@ -4225,6 +4257,74 @@ async function loadFeatures() {
         '<td class="feat-id">' + esc(f.id) + '</td>' +
         '</tr>'
     ).join('') + '</table>';
+}
+
+function renderFeatureCatalog() {
+    const container = document.getElementById('featuresContainer');
+    if (availableFeatures.length === 0) {
+        container.innerHTML = '<span style="color:var(--text2);">No features yet</span>';
+        return;
+    }
+    const GRID = 'display:grid;grid-template-columns:200px 1fr 1.6fr 150px;gap:12px;align-items:center;';
+    const header =
+        '<div style="' + GRID + 'padding:0 0 8px;border-bottom:1px solid var(--border);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;color:var(--text2);">' +
+        '<div>ID</div><div>Label</div><div>Description</div><div></div></div>';
+    container.innerHTML = header + availableFeatures.map(f =>
+        '<div style="' + GRID + 'padding:10px 0;border-bottom:1px solid var(--border);">' +
+            '<div style="font-family:monospace;font-size:13px;color:var(--text1);">' + esc(f.id) + '</div>' +
+            '<input type="text" id="feat-label-' + esc(f.id) + '" value="' + esc(f.label) + '">' +
+            '<input type="text" id="feat-desc-' + esc(f.id) + '" value="' + esc(f.description) + '">' +
+            '<span class="dropdown" onclick="event.stopPropagation();" style="justify-self:end;">' +
+                '<button onclick="toggleDropdown(event,\'feature-menu-' + esc(f.id) + '\')">Actions &#9662;</button>' +
+                '<div id="feature-menu-' + esc(f.id) + '" class="dropdown-menu" style="display:none;">' +
+                    '<button onclick="saveFeature(\'' + esc(f.id) + '\')">Save changes</button>' +
+                    '<div class="divider"></div><button class="danger" onclick="deleteFeature(\'' + esc(f.id) + '\')">Delete</button>' +
+                '</div>' +
+            '</span>' +
+        '</div>'
+    ).join('');
+}
+
+async function featureRequest(method, id, body, done) {
+    try {
+        const resp = await fetch(API + '/features' + (id ? '/' + encodeURIComponent(id) : ''), {
+            method,
+            headers: authHeaders(),
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            toast('Error: ' + (data.error || resp.status), 'error');
+            return false;
+        }
+        toast(done, 'success');
+        await loadFeatures();
+        return true;
+    } catch (e) {
+        toast('Failed: ' + e.message, 'error');
+        return false;
+    }
+}
+
+async function createFeature() {
+    const fields = ['newFeatureId', 'newFeatureLabel', 'newFeatureDesc'].map(id => document.getElementById(id));
+    const [id, label, description] = fields.map(el => el.value.trim());
+    if (!id || !label) { toast('ID and label are required', 'error'); return; }
+    if (await featureRequest('POST', '', { id, label, description }, 'Feature "' + id + '" created')) {
+        fields.forEach(el => el.value = '');
+    }
+}
+
+function saveFeature(id) {
+    const label = document.getElementById('feat-label-' + id).value.trim();
+    const description = document.getElementById('feat-desc-' + id).value.trim();
+    if (!label) { toast('Label is required', 'error'); return; }
+    featureRequest('PUT', id, { label, description }, 'Feature "' + id + '" saved');
+}
+
+function deleteFeature(id) {
+    if (!confirm('Delete feature "' + id + '"? Licenses that already have it keep it.')) return;
+    featureRequest('DELETE', id, null, 'Feature "' + id + '" deleted');
 }
 
 function getSelectedFeatures() {

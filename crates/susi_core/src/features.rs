@@ -5,7 +5,8 @@ pub const VEHICULAR_FUSION: &str = "vehicular_fusion";
 pub const DIFFERENTIAL_IMU_FUSION: &str = "differential_imu_fusion";
 pub const VARJO_HMD: &str = "varjo_hmd";
 
-pub const ALL_FEATURES: &[FeatureInfo] = &[
+/// Seeds the server's editable feature catalog on first start.
+pub const DEFAULT_FEATURES: &[FeatureInfo] = &[
     FeatureInfo {
         id: IMU_OPTICAL_FUSION,
         label: "IMU-Optical Fusion",

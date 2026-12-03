@@ -1139,6 +1139,24 @@ impl LicenseDb {
             params![Utc::now().to_rfc3339()],
         );
 
+        // Seed the feature catalog only when the table is first created, so a
+        // feature an admin deletes stays deleted across restarts.
+        if self
+            .conn
+            .execute_batch(
+                "CREATE TABLE license_features (
+                     id TEXT PRIMARY KEY,
+                     label TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .is_ok()
+        {
+            for f in crate::features::DEFAULT_FEATURES {
+                let _ = self.insert_license_feature(f.id, f.label, f.description);
+            }
+        }
+
         // Track last server contact separately from the first activation.
         // Existing rows fall back to activated_at, which the old code
         // refreshed on every renewal.
@@ -1985,6 +2003,7 @@ mod tickets;
 mod newsletter;
 mod releases;
 mod products;
+mod license_features;
 mod license_listing;
 mod docs;
 mod website;

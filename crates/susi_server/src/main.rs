@@ -2928,10 +2928,6 @@ async fn handle_health() -> &'static str {
     "OK"
 }
 
-async fn handle_features() -> Json<Vec<susi_core::features::FeatureInfo>> {
-    Json(susi_core::features::ALL_FEATURES.to_vec())
-}
-
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -3365,7 +3361,11 @@ async fn main() -> Result<()> {
         .route("/api/v1/mcp/hub", get(mcp_relay::handle_hub))
         .route("/mcp", post(mcp_relay::handle_mcp))
         // Available license features
-        .route("/api/v1/features", get(handle_features))
+        .route("/api/v1/features", get(licenses::handle_list_features).post(licenses::handle_create_feature))
+        .route(
+            "/api/v1/features/{id}",
+            axum::routing::put(licenses::handle_update_feature).delete(licenses::handle_delete_feature),
+        )
         // Auth endpoints
         .route("/api/v1/auth/login", post(auth::handle_login))
         .route("/api/v1/auth/signin-code", post(auth::handle_signin_code_exchange))

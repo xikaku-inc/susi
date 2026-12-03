@@ -433,3 +433,104 @@ pub(crate) async fn handle_my_deactivate_machine(
         "tombstone_hours": TOMBSTONE_TTL_HOURS,
     })))
 }
+
+// ---------------------------------------------------------------------------
+// Feature catalog (the features offered when creating or editing a license)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub(crate) struct FeatureRequest {
+    #[serde(default)]
+    id: String,
+    label: String,
+    #[serde(default)]
+    description: String,
+}
+
+pub(crate) async fn handle_list_features(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<ErrorResponse>)> {
+    let rows = state
+        .db
+        .lock()
+        .list_license_features()
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, label, description)| serde_json::json!({ "id": id, "label": label, "description": description }))
+            .collect(),
+    ))
+}
+
+pub(crate) async fn handle_create_feature(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<FeatureRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_admin_full(&state, &principal)?;
+    let id = req.id.trim();
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Feature id must be 1-64 characters of a-z, 0-9 and _",
+        ));
+    }
+    let label = req.label.trim();
+    if label.is_empty() {
+        return Err(error_response(StatusCode::BAD_REQUEST, "Missing feature label"));
+    }
+    let db = state.db.lock();
+    if !db
+        .insert_license_feature(id, label, req.description.trim())
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    {
+        return Err(error_response(StatusCode::CONFLICT, "Feature already exists"));
+    }
+    audit_db(&db, &principal.username, "feature.create", id, label);
+    Ok(Json(serde_json::json!({ "status": "OK", "id": id })))
+}
+
+/// Update a feature's label and description (the id is immutable - licenses
+/// and client binaries reference it).
+pub(crate) async fn handle_update_feature(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FeatureRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_admin_full(&state, &principal)?;
+    let label = req.label.trim();
+    if label.is_empty() {
+        return Err(error_response(StatusCode::BAD_REQUEST, "Missing feature label"));
+    }
+    let db = state.db.lock();
+    if !db
+        .update_license_feature(&id, label, req.description.trim())
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    {
+        return Err(error_response(StatusCode::NOT_FOUND, "Feature not found"));
+    }
+    audit_db(&db, &principal.username, "feature.update", &id, label);
+    Ok(Json(serde_json::json!({ "status": "OK", "id": id })))
+}
+
+/// Remove a feature from the catalog. Existing licenses keep the feature.
+pub(crate) async fn handle_delete_feature(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_admin_full(&state, &principal)?;
+    let db = state.db.lock();
+    if !db
+        .delete_license_feature(&id)
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    {
+        return Err(error_response(StatusCode::NOT_FOUND, "Feature not found"));
+    }
+    audit_db(&db, &principal.username, "feature.delete", &id, "");
+    Ok(Json(serde_json::json!({ "status": "OK" })))
+}
