@@ -4,6 +4,7 @@ pub const IMU_OPTICAL_FUSION: &str = "imu_optical_fusion";
 pub const VEHICULAR_FUSION: &str = "vehicular_fusion";
 pub const DIFFERENTIAL_IMU_FUSION: &str = "differential_imu_fusion";
 pub const VARJO_HMD: &str = "varjo_hmd";
+pub const ROBOTICS: &str = "robotics";
 
 pub const ALL_FEATURES: &[FeatureInfo] = &[
     FeatureInfo {
@@ -25,6 +26,11 @@ pub const ALL_FEATURES: &[FeatureInfo] = &[
         id: VARJO_HMD,
         label: "Varjo HMD",
         description: "Bidirectional Varjo Base bridge: IMU in, fused pose out",
+    },
+    FeatureInfo {
+        id: ROBOTICS,
+        label: "Robotics",
+        description: "LeRobot recording, training and policies, hand teleoperation and the robot arm nodes",
     },
 ];
 
