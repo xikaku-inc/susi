@@ -5718,6 +5718,43 @@ fn test_redirect_map_and_bulk_import() {
     assert_eq!(resp.status().as_u16(), 401);
 }
 
+/// Hero videos run past 100 MB; the upload streams to disk and reports the size.
+#[test]
+fn test_large_video_asset_upload() {
+    let server = TestServer::start();
+    let http = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .unwrap();
+    let token = server.admin_token();
+
+    let size = 150 * 1024 * 1024;
+    let boundary = "XBIGBOUNDARY";
+    let mut mp = Vec::with_capacity(size + 256);
+    mp.extend_from_slice(format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+    ).as_bytes());
+    mp.extend((0..size).map(|i| (i % 251) as u8));
+    mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = http
+        .post(format!("{}/website/assets?site=xikaku", server.api_url))
+        .bearer_auth(&token)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(mp)
+        .send().expect("upload video");
+    assert!(resp.status().is_success(), "upload: {}", resp.text().unwrap_or_default());
+    let v: serde_json::Value = resp.json().unwrap();
+    assert_eq!(v["size"].as_u64(), Some(size as u64));
+
+    let resp = http
+        .get(format!("{}/website/assets/big.mp4", server.api_url))
+        .header("Host", "xikaku.com")
+        .header("Range", "bytes=1000-1003")
+        .send().expect("get video");
+    assert_eq!(resp.status().as_u16(), 206);
+    assert_eq!(resp.bytes().unwrap().as_ref(), &[(1000 % 251) as u8, (1001 % 251) as u8, (1002 % 251) as u8, (1003 % 251) as u8]);
+}
+
 /// Video assets serve with byte-range support - Safari refuses to stream
 /// media from a server that answers a Range request with a plain 200.
 #[test]

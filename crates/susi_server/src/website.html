@@ -639,7 +639,7 @@ div.grid.cols-6 { --cols: 6; }
         repeating-conic-gradient(var(--bg) 0% 25%, var(--bg2) 0% 50%)
         50% / 16px 16px;
 }
-.asset-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+.asset-thumb img, .asset-thumb video { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
 .asset-meta { padding: 8px 10px; font-size: 12px; }
 .asset-name {
     font-family: ui-monospace, monospace;
@@ -2264,7 +2264,7 @@ function initEasyMDE(initialBody) {
         status: ['lines', 'words'],
         uploadImage: true,
         imageUploadFunction: easymdeImageUpload,
-        imageMaxSize: 100 * 1024 * 1024,
+        imageMaxSize: 200 * 1024 * 1024,
         imageAccept: 'image/*, video/mp4, video/webm',
         imageTexts: {
             sbInit: 'Attach images by drag-and-drop, paste, or the upload button.',
@@ -3008,7 +3008,9 @@ function renderAssets() {
             ? '<span class="asset-usage-pill orphan">orphan</span>'
             : '<span class="asset-usage-pill" title="' + escHtml((a.pages || []).join(', ')) + '">used on ' + a.usage_count + '</span>';
         return '<div class="asset-tile' + (orphan ? ' orphan' : '') + '">'
-            + '<div class="asset-thumb"><img src="' + url + '" alt="' + escHtml(a.name) + '" loading="lazy"></div>'
+            + '<div class="asset-thumb">' + (/\.(mp4|webm)$/i.test(a.name)
+                ? '<video src="' + url + '#t=0.1" preload="metadata" muted playsinline></video>'
+                : '<img src="' + url + '" alt="' + escHtml(a.name) + '" loading="lazy">') + '</div>'
             + '<div class="asset-meta">'
                 + '<div class="asset-name">' + escHtml(a.name) + '</div>'
                 + '<div class="asset-info">' + pill + '<span>' + kb + '</span></div>'

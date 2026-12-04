@@ -9108,6 +9108,8 @@ function renderWebsiteAssetsTable() {
     tbody.innerHTML = shown.map((a, i) => {
         const preview = isImageAsset(a.name)
             ? '<img src="' + assetUrl(a.name) + '" loading="lazy" style="width:40px;height:40px;object-fit:cover;border-radius:4px;">'
+            : /\.(mp4|webm)$/i.test(a.name)
+            ? '<video src="' + assetUrl(a.name) + '#t=0.1" preload="metadata" muted playsinline style="width:40px;height:40px;object-fit:cover;border-radius:4px;"></video>'
             : '<span style="color:var(--text2);font-size:11px;">file</span>';
         const usedBy = (a.pages || []).map(s =>
                 '<a href="/site/' + encodeURIComponent(s) + wsQ() + '" target="_blank" rel="noopener"><code>' + escHtml(s) + '</code></a>')

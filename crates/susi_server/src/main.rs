@@ -3638,7 +3638,7 @@ async fn main() -> Result<()> {
         .merge(
             Router::new()
                 .route("/api/v1/website/assets", post(website::handle_upload_asset))
-                .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+                .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
         )
         .route(
             "/api/v1/website/pages/{slug}",

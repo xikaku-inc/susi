@@ -957,46 +957,60 @@ pub async fn handle_upload_asset(
     let principal = validate_principal(&headers, &state)?;
     require_site_admin(&state, &principal, site.id)?;
 
+    use tokio::io::AsyncWriteExt;
+    let io_err = |what: &str, e: std::io::Error| {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{}: {}", what, e))
+    };
+    let dir = assets_dir(&state, site);
     let mut file_name = String::new();
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(field) = multipart
+    let mut size: u64 = 0;
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| error_response(StatusCode::BAD_REQUEST, &format!("Multipart: {}", e)))?
     {
-        if field.name() == Some("file") {
-            file_name = field.file_name().unwrap_or("").to_string();
-            let data = field
-                .bytes()
+        if field.name() != Some("file") {
+            continue;
+        }
+        file_name = field.file_name().unwrap_or("").to_string();
+        safe_filename(&file_name)?;
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| io_err("mkdir", e))?;
+        // Stream to a temp file so a failed upload never clobbers the existing asset.
+        let tmp = dir.join(format!(".{}.upload", file_name));
+        let mut out = tokio::fs::File::create(&tmp).await.map_err(|e| io_err("create", e))?;
+        let res: Result<(), (StatusCode, Json<ErrorResponse>)> = async {
+            while let Some(chunk) = field
+                .chunk()
                 .await
-                .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
-            bytes = data.to_vec();
+                .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e.to_string()))?
+            {
+                size += chunk.len() as u64;
+                out.write_all(&chunk).await.map_err(|e| io_err("write", e))?;
+            }
+            out.flush().await.map_err(|e| io_err("write", e))
+        }
+        .await;
+        drop(out);
+        if res.is_err() || size == 0 {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res?;
             break;
         }
+        tokio::fs::rename(&tmp, dir.join(&file_name)).await.map_err(|e| io_err("rename", e))?;
+        break;
     }
-    if file_name.is_empty() || bytes.is_empty() {
+    if file_name.is_empty() || size == 0 {
         return Err(error_response(StatusCode::BAD_REQUEST, "Missing 'file' field"));
     }
-    safe_filename(&file_name)?;
-
-    let dir = assets_dir(&state, site);
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("mkdir: {}", e))
-    })?;
-    let path = dir.join(&file_name);
-    std::fs::write(&path, &bytes).map_err(|e| {
-        error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write: {}", e))
-    })?;
 
     {
         let db = state.db.lock();
-        db.upsert_website_asset(site.id, &file_name, bytes.len() as u64)
-            .map_err(db_err)?;
+        db.upsert_website_asset(site.id, &file_name, size).map_err(db_err)?;
     }
 
     let url = format!("/api/v1/website/assets/{}", file_name);
-    log::info!("Website asset uploaded: {} ({} bytes)", file_name, bytes.len());
-    Ok(Json(json!({ "name": file_name, "size": bytes.len(), "url": url })))
+    log::info!("Website asset uploaded: {} ({} bytes)", file_name, size);
+    Ok(Json(json!({ "name": file_name, "size": size, "url": url })))
 }
 
 pub async fn handle_delete_asset(
