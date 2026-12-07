@@ -17,6 +17,7 @@ mod users;
 mod releases;
 mod workspaces;
 mod tickets;
+mod production;
 mod newsletter;
 mod mcp_relay;
 
@@ -3792,6 +3793,14 @@ async fn main() -> Result<()> {
         .route("/api/v1/audit", get(handle_list_audit))
         // Cross-workspace ticket list (JWT, admin-only)
         .route("/api/v1/admin/tickets", get(tickets::handle_admin_list_tickets))
+        // Production records: stations upload, admins read
+        .merge(
+            Router::new()
+                .route("/api/v1/production/events", post(production::handle_upload_events))
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        )
+        .route("/api/v1/production/units", get(production::handle_list_units))
+        .route("/api/v1/production/units/{uid}", get(production::handle_get_unit))
         // Default-deny auth gate for the API surface (ASVS V4.1 single
         // enforcement point): every /api request needs a valid principal
         // unless the (method, path) is on the explicit public allow-list.

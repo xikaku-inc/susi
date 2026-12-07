@@ -2329,6 +2329,125 @@ fn test_audit_log_records_admin_actions() {
     assert_eq!(resp.status().as_u16(), 403);
 }
 
+/// Production records: the `production` role uploads and cannot read, admins
+/// read, a replayed record is a no-op and a bad record does not block a batch.
+#[test]
+fn test_production_records_upload_and_read() {
+    let server = TestServer::start();
+    let admin = server.admin_token();
+    let client = server.http();
+
+    for (name, role) in [("station", "production"), ("customer", "user")] {
+        client
+            .post(format!("{}/auth/users", server.api_url))
+            .bearer_auth(&admin)
+            .json(&json!({"username": name, "email": format!("{name}@example.com"), "role": role, "password": "stationpass123"}))
+            .send()
+            .expect("create user")
+            .error_for_status()
+            .expect("create user ok");
+    }
+    let api_token = |name: &str| -> String {
+        let jwt = client
+            .post(format!("{}/auth/login", server.api_url))
+            .json(&json!({"username": name, "password": "stationpass123"}))
+            .send()
+            .expect("login")
+            .json::<Value>()
+            .expect("json")["token"]
+            .as_str()
+            .expect("token")
+            .to_string();
+        // Minting a token needs the invitation password replaced first.
+        let jwt = client
+            .post(format!("{}/auth/change-password", server.api_url))
+            .bearer_auth(&jwt)
+            .json(&json!({"current_password": "stationpass123", "new_password": "stationpass456"}))
+            .send()
+            .expect("change-password")
+            .json::<Value>()
+            .expect("json")["token"]
+            .as_str()
+            .expect("fresh token")
+            .to_string();
+        client
+            .post(format!("{}/auth/api-tokens", server.api_url))
+            .bearer_auth(&jwt)
+            .json(&json!({"name": "bench"}))
+            .send()
+            .expect("mint")
+            .json::<Value>()
+            .expect("json")["token"]
+            .as_str()
+            .expect("api token")
+            .to_string()
+    };
+    let station = api_token("station");
+    let customer = api_token("customer");
+
+    let event = |record_id: &str, step: &str, result: &str, at: &str| {
+        json!({
+            "record_id": record_id, "uid": "001A002B3033510B", "serial": "3033510B001A002B", "model": "LPMS-IG1",
+            "step": step, "result": result, "station": "bench-1", "operator": "op",
+            "firmware_sha256": "ab".repeat(32), "occurred_at": at,
+            "record": {"durationS": 4.2, "error": if result == "PASS" { Value::Null } else { json!("verify failed") }},
+        })
+    };
+    let upload = |token: &str, events: Value| {
+        client
+            .post(format!("{}/production/events", server.api_url))
+            .bearer_auth(token)
+            .json(&json!({ "events": events }))
+            .send()
+            .expect("upload")
+    };
+
+    assert_eq!(upload(&customer, json!([event("r0", "program", "PASS", "2026-12-05T08:00:00+09:00")])).status().as_u16(), 403);
+    assert_eq!(upload(&station, json!([])).status().as_u16(), 400);
+
+    let resp = upload(
+        &station,
+        json!([
+            event("r1", "program", "FAIL", "2026-12-05T08:00:00+09:00"),
+            event("r2", "program", "PASS", "2026-12-05T08:05:00+09:00"),
+            event("r3", "program", "DONE", "2026-12-05T08:06:00+09:00"),
+            event("r1", "program", "FAIL", "2026-12-05T08:00:00+09:00"),
+        ]),
+    );
+    assert_eq!(resp.status().as_u16(), 200);
+    let results = resp.json::<Value>().expect("json")["results"].clone();
+    let statuses: Vec<&str> = results.as_array().expect("results").iter().map(|r| r["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["accepted", "accepted", "rejected", "duplicate"], "{results}");
+
+    // A replay from the offline queue changes nothing.
+    let replay = upload(&station, json!([event("r2", "program", "PASS", "2026-12-05T08:05:00+09:00")]));
+    assert_eq!(replay.json::<Value>().expect("json")["results"][0]["status"], json!("duplicate"));
+
+    let get = |token: &str, path: &str| {
+        client.get(format!("{}{}", server.api_url, path)).bearer_auth(token).send().expect("get")
+    };
+    for path in ["/production/units", "/production/units/001A002B3033510B"] {
+        assert_eq!(get(&station, path).status().as_u16(), 403, "the production role cannot read {path}");
+    }
+    // The production role opens no admin door.
+    assert_eq!(get(&station, "/audit").status().as_u16(), 403);
+
+    let list = get(&admin, "/production/units?q=3033").json::<Value>().expect("json");
+    assert_eq!(list["units"].as_array().expect("units").len(), 1);
+    assert_eq!(list["units"][0]["last_result"], json!("PASS"));
+    assert_eq!(list["units"][0]["serial"], json!("3033510B001A002B"));
+    assert_eq!(get(&admin, "/production/units?q=nomatch").json::<Value>().expect("json")["units"], json!([]));
+
+    let unit = get(&admin, "/production/units/001A002B3033510B").json::<Value>().expect("json");
+    let events = unit["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["record_id"], json!("r1"));
+    assert_eq!(events[0]["occurred_at"], json!("2026-12-04T23:00:00.000Z"));
+    assert_eq!(events[0]["record"]["error"], json!("verify failed"));
+    assert_eq!(events[1]["uploaded_by"], json!("station"));
+    assert_eq!(get(&admin, "/production/units/unknown").status().as_u16(), 404);
+}
+
 /// Stripe-style webhook signature over `{t}.{payload}` with the given secret.
 fn stripe_sig(secret: &str, payload: &str, ts: i64) -> String {
     use hmac::{Hmac, Mac};

@@ -1577,6 +1577,68 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
     </div>
 </div><!-- /page-audit -->
 
+<!-- Production records (admin) -->
+<div id="page-production" class="dash-page">
+    <div style="margin-top:32px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+        <h2 style="font-size:16px;font-weight:600;">Production</h2>
+        <input type="search" id="productionSearch" aria-label="Serial" autocomplete="off" oninput="onProductionSearch()" style="max-width:260px;">
+    </div>
+    <div id="productionUnitView" style="display:none;margin-bottom:20px;">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
+            <button class="secondary" onclick="location.hash='#/production'">Back</button>
+            <span id="productionUnitTitle" style="font-weight:600;"></span>
+        </div>
+        <div class="card" style="padding:0;">
+            <table style="width:100%;">
+                <thead>
+                    <tr>
+                        <th style="width:170px;">Time</th>
+                        <th style="width:130px;">Step</th>
+                        <th style="width:110px;">Result</th>
+                        <th style="width:140px;">Station</th>
+                        <th style="width:140px;">Operator</th>
+                        <th style="width:150px;">Firmware</th>
+                        <th>Error</th>
+                    </tr>
+                </thead>
+                <tbody id="productionEventsBody"></tbody>
+            </table>
+        </div>
+    </div>
+    <div id="productionListView">
+        <div class="card" style="padding:0;margin-bottom:20px;">
+            <table style="width:100%;">
+                <thead>
+                    <tr>
+                        <th style="width:170px;">Day</th>
+                        <th>Step</th>
+                        <th style="width:110px;">Passed</th>
+                        <th style="width:110px;">Failed</th>
+                        <th style="width:110px;">Refused</th>
+                    </tr>
+                </thead>
+                <tbody id="productionDailyBody"></tbody>
+            </table>
+        </div>
+        <div class="card" style="padding:0;">
+            <table style="width:100%;">
+                <thead>
+                    <tr>
+                        <th style="width:200px;">Serial</th>
+                        <th style="width:150px;">Model</th>
+                        <th style="width:130px;">Last step</th>
+                        <th style="width:110px;">Result</th>
+                        <th>Last activity</th>
+                    </tr>
+                </thead>
+                <tbody id="productionUnitsBody">
+                    <tr><td colspan="5" class="empty-state"><p>Loading...</p></td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div><!-- /page-production -->
+
 <!-- Tickets across all workspaces (admin) -->
 <div id="page-tickets" class="dash-page">
     <div style="margin-top:32px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
@@ -2577,6 +2639,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                 <select id="newUserRole" onchange="renderRoleSites('newUser')">
                     <option value="user">User</option>
                     <option value="site_admin">Site admin</option>
+                    <option value="production">Production</option>
                     <option value="admin">Admin</option>
                     <option value="owner" id="newUserRoleOwner">Owner</option>
                 </select>
@@ -2627,6 +2690,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                 <select id="editUserRole" onchange="renderRoleSites('editUser')">
                     <option value="user">User</option>
                     <option value="site_admin">Site admin</option>
+                    <option value="production">Production</option>
                     <option value="admin">Admin</option>
                     <option value="owner" id="editUserRoleOwner">Owner</option>
                 </select>
@@ -3209,6 +3273,7 @@ function showPage(name) {
     if (name === 'mylicenses' && authToken) loadMyLicenses();
     if (name === 'audit' && authToken) loadAudit();
     if (name === 'tickets' && authToken) loadTickets();
+    if (name === 'production' && authToken) loadProduction();
     if (name === 'newsletter' && authToken) loadNewsletter();
     if (name === 'backups' && authToken) loadBackupPage();
     if (name === 'users' && authToken) loadUsers();
@@ -3260,6 +3325,7 @@ function renderNav() {
         { page: 'website', label: 'Website', href: '#/website', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'shop', label: 'Shop', href: '#/shop', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'emails', label: 'Emails', href: '#/emails', show: !!authToken && isAdmin, group: 'admin' },
+        { page: 'production', label: 'Production', href: '#/production', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'audit', label: 'Audit', href: '#/audit', show: !!authToken && isAdmin, group: 'admin' },
         { page: 'backups', label: 'Backups', href: '#/backups', show: !!authToken && isAdmin, group: 'admin' },
     ];
@@ -7691,6 +7757,72 @@ async function loadAudit(more) {
     } catch (e) {
         tbody.innerHTML = '<tr><td colspan="5" class="empty-state"><p>Failed to load: ' + escHtml(e.message) + '</p></td></tr>';
     }
+}
+
+// ---- Production records (admin) ----
+// #/production lists units, #/production/{uid} shows one unit's history.
+const PRODUCTION_BADGE = { PASS: 'active', FAIL: 'revoked', REFUSED: 'expired' };
+let productionSearchTimer = null;
+
+function productionBadge(result) {
+    return '<span class="badge ' + (PRODUCTION_BADGE[result] || '') + '">' + escHtml(result) + '</span>';
+}
+
+function onProductionSearch() {
+    clearTimeout(productionSearchTimer);
+    productionSearchTimer = setTimeout(() => {
+        if (location.hash === '#/production') loadProduction(); else location.hash = '#/production';
+    }, 250);
+}
+
+async function loadProduction() {
+    const uid = location.hash.replace(/^#\/?/, '').split('/')[1];
+    document.getElementById('productionUnitView').style.display = uid ? '' : 'none';
+    document.getElementById('productionListView').style.display = uid ? 'none' : '';
+    const fail = (id, cols, e) => document.getElementById(id).innerHTML =
+        '<tr><td colspan="' + cols + '" class="empty-state"><p>Failed to load: ' + escHtml(e.message) + '</p></td></tr>';
+    if (uid) {
+        try {
+            const resp = await fetch(API + '/production/units/' + encodeURIComponent(decodeURIComponent(uid)), { headers: authHeaders() });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const data = await resp.json();
+            document.getElementById('productionUnitTitle').textContent =
+                [data.unit.serial || data.unit.uid, data.unit.model].filter(Boolean).join(' - ');
+            document.getElementById('productionEventsBody').innerHTML = data.events.map(e =>
+                '<tr>'
+                + '<td style="white-space:nowrap;color:var(--text2);">' + escHtml(formatDateTime(e.occurred_at)) + '</td>'
+                + '<td>' + escHtml(e.step) + '</td>'
+                + '<td>' + productionBadge(e.result) + '</td>'
+                + '<td>' + escHtml(e.station) + '</td>'
+                + '<td>' + escHtml(e.operator) + '</td>'
+                + '<td><code>' + escHtml((e.firmware_sha256 || '').slice(0, 12)) + '</code></td>'
+                + '<td style="color:var(--text2);">' + escHtml((e.record && e.record.error) || '') + '</td>'
+                + '</tr>'
+            ).join('');
+        } catch (e) { fail('productionEventsBody', 7, e); }
+        return;
+    }
+    const q = document.getElementById('productionSearch').value.trim();
+    const url = API + '/production/units?tz_offset_minutes=' + (-new Date().getTimezoneOffset())
+        + (q ? '&q=' + encodeURIComponent(q) : '');
+    try {
+        const resp = await fetch(url, { headers: authHeaders() });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        document.getElementById('productionDailyBody').innerHTML = data.daily.map(d =>
+            '<tr><td>' + escHtml(d.day) + '</td><td>' + escHtml(d.step) + '</td><td>' + d.pass + '</td><td>'
+            + d.fail + '</td><td>' + d.refused + '</td></tr>'
+        ).join('') || '<tr><td colspan="5" class="empty-state"><p>No records in the last 14 days.</p></td></tr>';
+        document.getElementById('productionUnitsBody').innerHTML = data.units.map(u =>
+            '<tr style="cursor:pointer;" onclick="location.hash=\'#/production/' + encodeURIComponent(u.uid) + '\'">'
+            + '<td><code>' + escHtml(u.serial || u.uid) + '</code></td>'
+            + '<td>' + escHtml(u.model) + '</td>'
+            + '<td>' + escHtml(u.last_step) + '</td>'
+            + '<td>' + productionBadge(u.last_result) + '</td>'
+            + '<td style="color:var(--text2);">' + escHtml(formatDateTime(u.last_event_at)) + '</td>'
+            + '</tr>'
+        ).join('') || '<tr><td colspan="5" class="empty-state"><p>No units found.</p></td></tr>';
+    } catch (e) { fail('productionUnitsBody', 5, e); }
 }
 
 // ---- Tickets across all workspaces (admin) ----

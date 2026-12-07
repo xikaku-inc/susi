@@ -76,7 +76,7 @@ pub(crate) async fn handle_create_user(
         return Err(error_response(StatusCode::BAD_REQUEST, "Username must be 1-64 characters"));
     }
     if !is_valid_role(&req.role) {
-        return Err(error_response(StatusCode::BAD_REQUEST, "Role must be owner, admin, site_admin or user"));
+        return Err(error_response(StatusCode::BAD_REQUEST, "Role must be owner, admin, site_admin, production or user"));
     }
     let admin_sites = admin_sites_for(&req.role, &req.sites)?;
     // Creating an owner is granting ownership, so it needs the same gate.
@@ -256,7 +256,7 @@ pub(crate) async fn handle_set_user_role(
     require_admin_full(&state, &principal)?;
 
     if !is_valid_role(&req.role) {
-        return Err(error_response(StatusCode::BAD_REQUEST, "Role must be owner, admin, site_admin or user"));
+        return Err(error_response(StatusCode::BAD_REQUEST, "Role must be owner, admin, site_admin, production or user"));
     }
     let admin_sites = admin_sites_for(&req.role, &req.sites)?;
     // Block self-demotion so an admin can't lock the org out of admin access.
