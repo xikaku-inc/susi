@@ -9019,3 +9019,271 @@ fn test_delete_api_token() {
     assert_eq!(count("/auth/api-tokens"), 0);
     assert_eq!(count("/auth/api-tokens/all"), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Hub tunnel: a hub's web UI on its own subdomain, for its owner only
+// ---------------------------------------------------------------------------
+
+mod hub_tunnel {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{ready, Context, Poll};
+
+    use axum::body::{Body, Bytes};
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use futures_util::{Sink, StreamExt};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    const DOMAIN: &str = "hubs.test";
+
+    struct WsIo {
+        socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+        pending: Bytes,
+    }
+
+    impl AsyncRead for WsIo {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            loop {
+                if !self.pending.is_empty() {
+                    let n = buf.remaining().min(self.pending.len());
+                    buf.put_slice(&self.pending.split_to(n));
+                    return Poll::Ready(Ok(()));
+                }
+                match ready!(self.socket.poll_next_unpin(cx)) {
+                    Some(Ok(Message::Binary(bytes))) => self.pending = bytes,
+                    Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Poll::Ready(Err(std::io::Error::other(e))),
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for WsIo {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            let mut socket = Pin::new(&mut self.socket);
+            ready!(socket.as_mut().poll_ready(cx)).map_err(std::io::Error::other)?;
+            socket.start_send(Message::Binary(Bytes::copy_from_slice(buf))).map_err(std::io::Error::other)?;
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.socket).poll_flush(cx).map_err(std::io::Error::other)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.socket).poll_close(cx).map_err(std::io::Error::other)
+        }
+    }
+
+    /// The hub's own web server: what a browser on the hub machine would see.
+    fn hub_app(id: &'static str) -> axum::Router {
+        let header = |h: &HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        axum::Router::new()
+            .route("/", get(move || async move { format!("ui of {id}") }))
+            .route("/api/info/", get(move |h: HeaderMap| async move {
+                axum::Json(json!({"id": id, "host": header(&h, "host"), "cookie": header(&h, "cookie"),
+                                  "forwarded": h.contains_key("x-forwarded-for") || h.contains_key("x-real-ip")}))
+            }))
+            .route("/api/stream", get(|| async {
+                Body::from_stream(futures_util::stream::unfold(0, |n| async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    (n < 3).then(|| (Ok::<_, std::io::Error>(format!("chunk{n}\n")), n + 1))
+                }))
+            }))
+            .route("/api/upload", post(|body: Bytes| async move { body.len().to_string() }))
+            .route("/api/ws", get(|ws: WebSocketUpgrade| async {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if socket.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }))
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+    }
+
+    /// Start a hub and its tunnel. Dropping the returned sender takes it offline.
+    fn spawn_hub(server: &TestServer, jwt: &str, id: &'static str) -> tokio::sync::oneshot::Sender<()> {
+        let url = format!("{}/hub/tunnel?id={id}&label=Hub%20{id}", server.api_url.replacen("http", "ws", 1));
+        let mut request = url.into_client_request().expect("ws request");
+        request.headers_mut().insert("Authorization", format!("Bearer {jwt}").parse().unwrap());
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, hub_app(id)).await });
+                let (socket, _) = tokio_tungstenite::connect_async(request).await.expect("tunnel connect");
+                let io = WsIo { socket, pending: Bytes::new() };
+                let mut session = tokio_yamux::Session::new_server(io, tokio_yamux::Config::default());
+                let mut closing = false;
+                loop {
+                    tokio::select! {
+                        stream = session.next() => {
+                            let Some(Ok(mut stream)) = stream else { break };
+                            tokio::spawn(async move {
+                                let mut local = tokio::net::TcpStream::connect(addr).await.unwrap();
+                                let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+                            });
+                        }
+                        // Close in-band: on Windows a sibling test's server process can inherit the socket and keep it open.
+                        _ = &mut stopped, if !closing => {
+                            closing = true;
+                            let mut control = session.control();
+                            tokio::spawn(async move { control.close().await });
+                        }
+                    }
+                }
+            });
+        });
+        stop
+    }
+
+    fn hubs(server: &TestServer, jwt: &str) -> Vec<Value> {
+        server.http().get(format!("{}/hubs", server.api_url)).bearer_auth(jwt).send().expect("hubs")
+            .json().expect("hubs json")
+    }
+
+    fn wait_slug(server: &TestServer, jwt: &str, id: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(hub) = hubs(server, jwt).iter().find(|h| h["id"] == id) {
+                return hub["slug"].as_str().unwrap().to_string();
+            }
+            assert!(Instant::now() < deadline, "hub {id} did not come online");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn browser() -> Client {
+        Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+    }
+
+    /// A request as the browser sends it to the hub's own host.
+    fn on_host(server: &TestServer, method: reqwest::Method, slug: &str, path: &str, cookie: &str) -> reqwest::blocking::RequestBuilder {
+        browser().request(method, format!("{}{path}", server.url))
+            .header("Host", format!("{slug}.{DOMAIN}"))
+            .header("Cookie", cookie)
+            .header("X-Forwarded-For", "203.0.113.9")
+    }
+
+    fn get_on(server: &TestServer, slug: &str, path: &str, cookie: &str) -> reqwest::blocking::Response {
+        on_host(server, reqwest::Method::GET, slug, path, cookie).send().expect("hub request")
+    }
+
+    fn open_status(server: &TestServer, jwt: &str, slug: &str) -> reqwest::StatusCode {
+        server.http().post(format!("{}/hubs/{slug}/open", server.api_url)).bearer_auth(jwt).send().expect("open").status()
+    }
+
+    /// Open the hub as its owner and return the session cookie pair.
+    fn open(server: &TestServer, jwt: &str, slug: &str) -> String {
+        let resp = server.http().post(format!("{}/hubs/{slug}/open", server.api_url)).bearer_auth(jwt).send().expect("open");
+        assert_eq!(resp.status(), 200);
+        let url = reqwest::Url::parse(resp.json::<Value>().unwrap()["url"].as_str().unwrap()).expect("open url");
+        assert_eq!(url.host_str().unwrap(), format!("{slug}.{DOMAIN}"));
+        let path = format!("{}?{}", url.path(), url.query().unwrap());
+
+        let resp = get_on(server, slug, &path, "");
+        assert_eq!(resp.status(), 303);
+        assert_eq!(resp.headers()["location"], "/");
+        let set = resp.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"), "{set}");
+        // A ticket works once.
+        assert_eq!(get_on(server, slug, &path, "").status(), 401);
+        set.split(';').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_hub_tunnel_serves_the_owner_only() {
+        let server = TestServer::start_with_env(&[("SUSI_HUB_DOMAIN", DOMAIN)]);
+        let admin = server.admin_token();
+        server.http().post(format!("{}/auth/users", server.api_url)).bearer_auth(&admin)
+            .json(&json!({"username": "bob", "email": "bob@example.com", "role": "user", "password": "bobpass12345"}))
+            .send().expect("create user").error_for_status().expect("create user ok");
+        let bob = server.elevated_token("bob", "bobpass12345");
+
+        assert!(hubs(&server, &admin).is_empty());
+        let stop_a = spawn_hub(&server, &admin, "a");
+        let _stop_b = spawn_hub(&server, &bob, "b");
+        let a = wait_slug(&server, &admin, "a");
+        let b = wait_slug(&server, &bob, "b");
+        assert_ne!(a, b);
+
+        // Each account lists and opens only its own hubs.
+        assert_eq!(hubs(&server, &admin).len(), 1);
+        assert_eq!(hubs(&server, &admin)[0]["label"], "Hub a");
+        assert_eq!(open_status(&server, &bob, &a), 404);
+        assert_eq!(open_status(&server, &admin, "nosuchhub"), 404);
+        assert_eq!(server.http().get(format!("{}/hubs", server.api_url)).send().unwrap().status(), 401);
+
+        // Without a session the hub host answers nothing of the hub.
+        assert_eq!(get_on(&server, &a, "/", "").status(), 401);
+        assert_eq!(get_on(&server, &a, "/api/info/", "susi_hub=bogus").status(), 401);
+
+        let cookie_a = open(&server, &admin, &a);
+        let cookie_b = open(&server, &bob, &b);
+        assert_eq!(get_on(&server, &a, "/", &cookie_a).text().unwrap(), "ui of a");
+        assert_eq!(get_on(&server, &b, "/", &cookie_b).text().unwrap(), "ui of b");
+        // A session is bound to its hub's host.
+        assert_eq!(get_on(&server, &b, "/", &cookie_a).status(), 401);
+        assert_eq!(get_on(&server, &a, "/", &cookie_b).status(), 401);
+
+        // The hub sees a local browser: loopback host, no proxy headers, no
+        // session cookie, other cookies and the path untouched.
+        let info: Value = get_on(&server, &a, "/api/info/", &format!("theme=dark; {cookie_a}; lang=en")).json().unwrap();
+        assert_eq!(info, json!({"id": "a", "host": "localhost", "cookie": "theme=dark; lang=en", "forwarded": false}));
+
+        // The dashboard itself is not reachable through a hub host.
+        assert_eq!(get_on(&server, &a, "/api/v1/hubs", &cookie_a).status(), 404);
+
+        // Streamed responses arrive chunk by chunk.
+        let started = Instant::now();
+        let mut resp = get_on(&server, &a, "/api/stream", &cookie_a);
+        let mut first = [0u8; 7];
+        std::io::Read::read_exact(&mut resp, &mut first).unwrap();
+        assert_eq!(&first, b"chunk0\n");
+        assert!(started.elapsed() < Duration::from_millis(400), "first chunk was held back");
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut resp, &mut rest).unwrap();
+        assert_eq!(rest, "chunk1\nchunk2\n");
+
+        // Uploads pass through whole.
+        let resp = on_host(&server, reqwest::Method::POST, &a, "/api/upload", &cookie_a).body(vec![7u8; 3_000_000]).send().unwrap();
+        assert_eq!(resp.text().unwrap(), "3000000");
+
+        // WebSockets are relayed both ways.
+        let mut request = format!("{}/api/ws", server.url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        request.headers_mut().insert("Host", format!("{a}.{DOMAIN}").parse().unwrap());
+        request.headers_mut().insert("Cookie", cookie_a.parse().unwrap());
+        let (mut ws, _) = tungstenite::connect(request).expect("ws through tunnel");
+        ws.send(tungstenite::Message::text("ping over tunnel")).unwrap();
+        assert_eq!(ws.read().unwrap().into_text().unwrap().as_str(), "ping over tunnel");
+        drop(ws);
+
+        // An offline hub is reported as such and leaves the list.
+        drop(stop_a);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !hubs(&server, &admin).is_empty() {
+            assert!(Instant::now() < deadline, "hub a stayed online");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(get_on(&server, &a, "/", &cookie_a).status(), 502);
+        assert_eq!(get_on(&server, &b, "/", &cookie_b).text().unwrap(), "ui of b");
+    }
+
+    #[test]
+    fn test_hub_tunnel_is_off_without_a_domain() {
+        let server = TestServer::start();
+        let admin = server.admin_token();
+        let _stop = spawn_hub(&server, &admin, "a");
+        let slug = wait_slug(&server, &admin, "a");
+        assert_eq!(open_status(&server, &admin, &slug), 404);
+        // The host header alone selects nothing: the dashboard answers.
+        assert_eq!(get_on(&server, &slug, "/api/v1/hubs", "").status(), 401);
+    }
+}

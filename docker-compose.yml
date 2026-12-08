@@ -23,6 +23,7 @@ services:
       - SUSI_SMTP_FROM_NAME=${SUSI_SMTP_FROM_NAME:-Susi}
       - SUSI_SMTP_FROM_ADDR=${SUSI_SMTP_FROM_ADDR:-}
       - SUSI_MAGIC_LINK_BASE_URL=${SUSI_MAGIC_LINK_BASE_URL:-}
+      - SUSI_HUB_DOMAIN=${SUSI_HUB_DOMAIN:-}
       # Newsletter relay - deliberately separate credentials from the account
       # mail above, so a campaign that trips a sending limit cannot take
       # sign-in codes and password resets down with it. Empty host = campaign

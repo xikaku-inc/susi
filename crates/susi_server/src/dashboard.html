@@ -933,6 +933,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                 <button id="btn2FA" onclick="show2FAModal()" style="display:none;">2FA</button>
                 <button id="btnSessions" onclick="showSessionsModal()" style="display:none;">Sessions</button>
                 <button id="btnApiTokens" onclick="showApiTokensModal()" style="display:none;">API Tokens</button>
+                <button id="btnHubs" onclick="showHubsModal()" style="display:none;">FusionHubs</button>
                 <div class="divider"></div>
                 <button class="danger" id="btnLogout" onclick="logout()">Logout</button>
             </div>
@@ -952,6 +953,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
         <button onclick="show2FAModal()">2FA</button>
         <button onclick="showSessionsModal()">Sessions</button>
         <button onclick="showApiTokensModal()">API Tokens</button>
+        <button onclick="showHubsModal()">FusionHubs</button>
         <button class="danger" onclick="logout()">Logout</button>
     </div>
 </nav>
@@ -2885,6 +2887,19 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
     </div>
 </div>
 
+<!-- FusionHubs Modal -->
+<div id="hubsModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeHubsModal()">
+    <div class="modal" style="max-width:min(640px,95vw);width:min(640px,95vw);">
+        <h2>FusionHubs</h2>
+        <div class="modal-body">
+            <div id="hubsList"><p class="empty-state">Loading...</p></div>
+        </div>
+        <div class="form-actions">
+            <button class="secondary" onclick="closeHubsModal()">Close</button>
+        </div>
+    </div>
+</div>
+
 <!-- API Tokens Modal -->
 <div id="apiTokensModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeApiTokensModal()">
     <div class="modal" style="max-width:min(1000px,95vw);width:min(1000px,95vw);">
@@ -3345,6 +3360,7 @@ function renderNav() {
     document.getElementById('btn2FA').style.display = authToken ? 'block' : 'none';
     document.getElementById('btnSessions').style.display = authToken ? 'block' : 'none';
     document.getElementById('btnApiTokens').style.display = authToken ? 'block' : 'none';
+    document.getElementById('btnHubs').style.display = authToken ? 'block' : 'none';
 }
 
 function showLogin() {
@@ -4854,6 +4870,47 @@ async function revokeSession(id) {
         toast('Session revoked', 'success');
         loadSessions();
     } catch (e) { toast('Failed: ' + e.message, 'error'); }
+}
+
+function showHubsModal() {
+    document.getElementById('hubsModal').classList.add('visible');
+    loadHubs();
+}
+
+function closeHubsModal() {
+    document.getElementById('hubsModal').classList.remove('visible');
+}
+
+async function loadHubs() {
+    const box = document.getElementById('hubsList');
+    try {
+        const resp = await fetch(API + '/hubs', { headers: authHeaders() });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const hubs = await resp.json();
+        if (!hubs.length) { box.innerHTML = '<p class="empty-state">No FusionHub is online.</p>'; return; }
+        box.innerHTML = hubs.map(h =>
+            '<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);">'
+            + '<div style="flex:1;min-width:0;font-size:13px;">' + esc(h.label) + '</div>'
+            + '<button onclick="openHub(\'' + esc(h.slug) + '\')">Open</button>'
+            + '</div>'
+        ).join('');
+    } catch (e) {
+        box.innerHTML = '<p class="empty-state">Failed to load: ' + esc(e.message) + '</p>';
+    }
+}
+
+// Open the tab before the request so the popup blocker lets it through.
+async function openHub(slug) {
+    const tab = window.open('', '_blank');
+    try {
+        const resp = await fetch(API + '/hubs/' + slug + '/open', { method: 'POST', headers: authHeaders() });
+        if (!resp.ok) throw new Error((await resp.json()).error || 'HTTP ' + resp.status);
+        tab.location = (await resp.json()).url;
+    } catch (e) {
+        tab.close();
+        toast('Failed: ' + e.message, 'error');
+        loadHubs();
+    }
 }
 
 async function revokeOtherSessions() {
