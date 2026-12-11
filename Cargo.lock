@@ -3798,8 +3798,11 @@ dependencies = [
  "clap",
  "env_logger",
  "flate2",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
+ "hyper 1.8.1",
+ "hyper-util",
  "jsonwebtoken",
  "lettre",
  "log",
@@ -3823,7 +3826,9 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
+ "tokio-yamux",
  "totp-rs",
  "tower",
  "tower-http",
@@ -4086,6 +4091,20 @@ dependencies = [
  "futures-sink",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tokio-yamux"
+version = "0.3.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "873dfce4673520264885b93f8a1e9a9a033f9912e0de866351ed9fae796baba7"
+dependencies = [
+ "bytes",
+ "futures",
+ "log",
+ "tokio",
+ "tokio-util",
+ "web-time",
 ]
 
 [[package]]

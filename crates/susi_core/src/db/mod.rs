@@ -29,11 +29,15 @@ pub const DEFAULT_PRODUCT: &str = "fusionhub";
 // against "admin" directly - an owner failing such a check would silently lose
 // access to the rest of the application. Every gate goes through
 // `is_admin_role`.
+//
+// `production` also sits outside the tiers: a `user` who may additionally
+// upload production records, and nothing else. It cannot read them back.
 
 pub const ROLE_USER: &str = "user";
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_OWNER: &str = "owner";
 pub const ROLE_SITE_ADMIN: &str = "site_admin";
+pub const ROLE_PRODUCTION: &str = "production";
 
 /// The site owning unscoped legacy data - the same fixed id the server's site
 /// registry uses. Account-level newsletter consent maps onto this site's
@@ -51,7 +55,7 @@ pub fn is_owner_role(role: &str) -> bool {
 }
 
 pub fn is_valid_role(role: &str) -> bool {
-    matches!(role, ROLE_USER | ROLE_ADMIN | ROLE_OWNER | ROLE_SITE_ADMIN)
+    matches!(role, ROLE_USER | ROLE_ADMIN | ROLE_OWNER | ROLE_SITE_ADMIN | ROLE_PRODUCTION)
 }
 
 /// Roles that can publish or administer, and so must hold a password and 2FA.
@@ -178,6 +182,42 @@ pub struct TicketRow {
     pub created_at: String,
     pub updated_at: String,
     pub comment_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProductionUnitRow {
+    pub uid: String,
+    pub serial: String,
+    pub model: String,
+    pub last_step: String,
+    pub last_result: String,
+    pub last_event_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProductionEventRow {
+    pub id: i64,
+    pub record_id: String,
+    pub uid: String,
+    pub step: String,
+    pub result: String,
+    pub station: String,
+    pub operator: String,
+    pub firmware_sha256: String,
+    pub occurred_at: String,
+    pub received_at: String,
+    pub uploaded_by: String,
+    pub record: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProductionDayRow {
+    pub day: String,
+    pub step: String,
+    pub pass: i64,
+    pub fail: i64,
+    pub refused: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -974,7 +1014,46 @@ impl LicenseDb {
             CREATE TABLE IF NOT EXISTS newsletter_oauth (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+
+            -- Production records. One row per device (chip UID) carrying its
+            -- latest state, and one append-only row per production step.
+            -- record_id is minted by the station, so a re-upload from its
+            -- offline queue is a no-op.
+            CREATE TABLE IF NOT EXISTS production_units (
+                uid           TEXT PRIMARY KEY,
+                serial        TEXT NOT NULL DEFAULT '',
+                model         TEXT NOT NULL DEFAULT '',
+                last_step     TEXT NOT NULL DEFAULT '',
+                last_result   TEXT NOT NULL DEFAULT '',
+                last_event_at TEXT NOT NULL DEFAULT '',
+                created_at    TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_production_units_serial
+                ON production_units(serial);
+            CREATE INDEX IF NOT EXISTS idx_production_units_last
+                ON production_units(last_event_at DESC);
+
+            CREATE TABLE IF NOT EXISTS production_events (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id       TEXT NOT NULL UNIQUE,
+                -- Empty when the step failed before the chip could be read
+                uid             TEXT NOT NULL DEFAULT '',
+                step            TEXT NOT NULL,
+                -- PASS | FAIL | REFUSED
+                result          TEXT NOT NULL,
+                station         TEXT NOT NULL DEFAULT '',
+                operator        TEXT NOT NULL DEFAULT '',
+                firmware_sha256 TEXT NOT NULL DEFAULT '',
+                occurred_at     TEXT NOT NULL,
+                received_at     TEXT NOT NULL,
+                uploaded_by     TEXT NOT NULL,
+                record          TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_production_events_uid
+                ON production_events(uid, occurred_at);
+            CREATE INDEX IF NOT EXISTS idx_production_events_time
+                ON production_events(occurred_at);",
             )
             .map_err(|e| LicenseError::Other(format!("DB init: {}", e)))?;
         self.migrate()?;
@@ -2000,6 +2079,7 @@ mod config_revisions;
 mod recordings;
 mod workspace_files;
 mod tickets;
+mod production;
 mod newsletter;
 mod releases;
 mod products;
@@ -2019,6 +2099,7 @@ pub use newsletter::{
     MAX_DELIVERY_ATTEMPTS,
 };
 pub use tickets::{is_valid_ticket_status, TICKET_STATUSES};
+pub use production::{NewProductionEvent, PRODUCTION_RESULTS};
 
 
 fn row_to_api_token_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiTokenInfo> {

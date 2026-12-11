@@ -17,8 +17,10 @@ mod users;
 mod releases;
 mod workspaces;
 mod tickets;
+mod production;
 mod newsletter;
 mod mcp_relay;
+mod hub_tunnel;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -218,6 +220,11 @@ struct Cli {
     #[arg(long, env = "SUSI_SHOP_BASE_URL", default_value = "")]
     shop_base_url: String,
 
+    /// Domain whose subdomains serve the web UI of connected FusionHub
+    /// instances, e.g. `hubs.example.com`. Empty disables the hub tunnel.
+    #[arg(long, env = "SUSI_HUB_DOMAIN", default_value = "")]
+    hub_domain: String,
+
     /// Where "new order" email notifications are sent after a successful
     /// checkout. Empty = don't send. Falls back to smtp_from_addr if blank.
     #[arg(long, env = "SUSI_SHOP_NOTIFY_ADDR", default_value = "")]
@@ -346,6 +353,8 @@ struct AppState {
     /// immediately instead of waiting out the tick interval.
     newsletter_wake: tokio::sync::Notify,
     mcp: mcp_relay::RelayState,
+    hubs: hub_tunnel::TunnelState,
+    hub_domain: String,
 }
 
 // Sign-in code TTL: long enough for a user to switch to their mail client and
@@ -3215,6 +3224,8 @@ async fn main() -> Result<()> {
         newsletter_sending: AtomicBool::new(false),
         newsletter_wake: tokio::sync::Notify::new(),
         mcp: Default::default(),
+        hubs: Default::default(),
+        hub_domain: cli.hub_domain.clone(),
     });
 
     // Owner bootstrap. Ownership can otherwise only come from an existing
@@ -3360,6 +3371,9 @@ async fn main() -> Result<()> {
         .route("/api/v1/oauth/approve", post(mcp_relay::handle_approve))
         .route("/api/v1/mcp/hub", get(mcp_relay::handle_hub))
         .route("/mcp", post(mcp_relay::handle_mcp))
+        .route("/api/v1/hub/tunnel", get(hub_tunnel::handle_tunnel))
+        .route("/api/v1/hubs", get(hub_tunnel::handle_list))
+        .route("/api/v1/hubs/{slug}/open", post(hub_tunnel::handle_open))
         // Available license features
         .route("/api/v1/features", get(licenses::handle_list_features).post(licenses::handle_create_feature))
         .route(
@@ -3792,6 +3806,14 @@ async fn main() -> Result<()> {
         .route("/api/v1/audit", get(handle_list_audit))
         // Cross-workspace ticket list (JWT, admin-only)
         .route("/api/v1/admin/tickets", get(tickets::handle_admin_list_tickets))
+        // Production records: stations upload, admins read
+        .merge(
+            Router::new()
+                .route("/api/v1/production/events", post(production::handle_upload_events))
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        )
+        .route("/api/v1/production/units", get(production::handle_list_units))
+        .route("/api/v1/production/units/{uid}", get(production::handle_get_unit))
         // Default-deny auth gate for the API surface (ASVS V4.1 single
         // enforcement point): every /api request needs a valid principal
         // unless the (method, path) is on the explicit public allow-list.
@@ -3836,7 +3858,7 @@ async fn main() -> Result<()> {
             HeaderName::from_static("cross-origin-opener-policy"),
             HeaderValue::from_static("same-origin"),
         ))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     // Trailing slashes are trimmed before routing: every legacy WordPress
     // URL ends in '/', and matchit treats /site/{slug}/ as unmatched. This
@@ -3844,6 +3866,8 @@ async fn main() -> Result<()> {
     // route matching, too late.
     let app = tower_http::normalize_path::NormalizePathLayer::trim_trailing_slash()
         .layer(app);
+    // Hub subdomains bypass the router: their requests go to the hub as they are.
+    let app = axum::middleware::from_fn_with_state(state, hub_tunnel::dispatch).layer(app);
 
     let listener = tokio::net::TcpListener::bind(&cli.listen)
         .await
