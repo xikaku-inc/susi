@@ -2588,6 +2588,27 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
     </div>
 </div>
 
+<!-- Config Modal (rename / duplicate / move share it; configModal.mode decides which) -->
+<div id="configModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeConfigModal()">
+    <div class="modal">
+        <h2 id="configModalHeading">Rename Config</h2>
+        <div class="modal-body">
+            <div class="form-row" id="configFormNameRow">
+                <label>Name</label>
+                <input type="text" id="configFormName">
+            </div>
+            <div class="form-row" id="configFormWsRow">
+                <label>Workspace</label>
+                <select id="configFormWs"></select>
+            </div>
+        </div>
+        <div class="form-actions">
+            <button class="secondary" onclick="closeConfigModal()">Cancel</button>
+            <button id="configModalSubmit" onclick="submitConfigModal()">Save</button>
+        </div>
+    </div>
+</div>
+
 <!-- Newsletter delivery report -->
 <div id="newsletterDeliveriesModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeNewsletterDeliveries()">
     <div class="modal" style="max-width:720px;">
@@ -6488,13 +6509,16 @@ function closeWsDetail() {
     if (location.hash.startsWith('#/workspaces/')) location.hash = '#/workspaces';
 }
 
+let wsConfigs = [];
+let configModal = null;
+
 async function loadWsConfigs(wsId) {
     const container = document.getElementById('wsDetailConfigs');
     try {
         const resp = await fetch(API + '/workspaces/' + wsId + '/configs', { headers: authHeaders() });
         if (!resp.ok) { container.innerHTML = '<div style="color:var(--text2);font-size:13px;">Failed to load</div>'; return; }
         const data = await resp.json();
-        const configs = data.configs || [];
+        const configs = wsConfigs = data.configs || [];
         if (configs.length === 0) {
             container.innerHTML = '<div class="empty-state">No config revisions yet.</div>';
             return;
@@ -6506,11 +6530,93 @@ async function loadWsConfigs(wsId) {
                     <span style="margin-left:8px;">${esc(c.name) || ''}</span>
                     <span style="margin-left:8px;color:var(--text2);">${esc(c.description) || ''}</span>
                 </span>
-                <span class="machine-code">${esc(c.author)} &middot; ${formatDate(c.created_at)}</span>
+                <span class="machine-code" style="display:flex;align-items:center;gap:10px;">
+                    <span>${esc(c.author)} &middot; ${formatDate(c.created_at)}</span>
+                    <span class="dropdown" onclick="event.stopPropagation();">
+                        <button onclick="toggleDropdown(event,'ws-config-menu-${c.id}')">Actions &#9662;</button>
+                        <div id="ws-config-menu-${c.id}" class="dropdown-menu" style="display:none;">
+                            <button onclick="openConfigModal('rename',${c.id})">Rename</button>
+                            <button onclick="openConfigModal('duplicate',${c.id})">Duplicate</button>
+                            <button onclick="openConfigModal('move',${c.id})">Move</button>
+                            <div class="divider"></div>
+                            <button class="danger" onclick="deleteWsConfig(${c.id})">Delete</button>
+                        </div>
+                    </span>
+                </span>
             </div>
         `).join('');
     } catch (e) {
         container.innerHTML = '<div style="color:var(--text2);font-size:13px;">Failed to load configs</div>';
+    }
+}
+
+async function openConfigModal(mode, id) {
+    const c = wsConfigs.find(x => x.id === id);
+    if (!c) return;
+    if (mode !== 'rename') {
+        const resp = await fetch(API + '/workspaces', { headers: authHeaders() });
+        if (!resp.ok) { toast('Could not load workspaces', 'error'); return; }
+        const list = ((await resp.json()).workspaces || []).filter(w => mode === 'duplicate' || w.id !== selectedWsId);
+        if (!list.length) { toast('No other workspace available', 'error'); return; }
+        document.getElementById('configFormWs').innerHTML = list.map(w =>
+            '<option value="' + esc(w.id) + '"' + (w.id === selectedWsId ? ' selected' : '') + '>' + esc(w.name) + '</option>').join('');
+    }
+    configModal = { mode, c };
+    document.getElementById('configModalHeading').textContent = { rename: 'Rename Config', duplicate: 'Duplicate Config', move: 'Move Config' }[mode];
+    document.getElementById('configModalSubmit').textContent = { rename: 'Save', duplicate: 'Duplicate', move: 'Move' }[mode];
+    document.getElementById('configFormNameRow').style.display = mode === 'move' ? 'none' : '';
+    document.getElementById('configFormWsRow').style.display = mode === 'rename' ? 'none' : '';
+    document.getElementById('configFormName').value = c.name || '';
+    document.getElementById('configModal').classList.add('visible');
+}
+
+function closeConfigModal() {
+    document.getElementById('configModal').classList.remove('visible');
+}
+
+async function submitConfigModal() {
+    if (!selectedWsId || !configModal) return;
+    const { mode, c } = configModal;
+    const name = document.getElementById('configFormName').value.trim();
+    const target_workspace_id = document.getElementById('configFormWs').value;
+    const base = API + '/workspaces/' + selectedWsId + '/configs/' + c.id;
+    const [url, method, payload] =
+        mode === 'rename' ? [base, 'PUT', { name, description: c.description }]
+        : mode === 'duplicate' ? [base + '/copy', 'POST', { name, target_workspace_id }]
+        : [base + '/move', 'POST', { target_workspace_id }];
+    try {
+        const resp = await fetch(url, { method, headers: authHeaders(), body: JSON.stringify(payload) });
+        if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            toast('Error: ' + (d.error || 'Could not update config'), 'error');
+            return;
+        }
+        closeConfigModal();
+        toast({ rename: 'Config renamed', duplicate: 'Config duplicated', move: 'Config moved' }[mode], 'success');
+        loadWsConfigs(selectedWsId);
+    } catch (e) {
+        toast('Failed: ' + e.message, 'error');
+    }
+}
+
+async function deleteWsConfig(id) {
+    if (!selectedWsId) return;
+    const c = wsConfigs.find(x => x.id === id);
+    if (!confirm('Delete config "' + ((c && c.name) || id) + '"? This cannot be undone.')) return;
+    try {
+        const resp = await fetch(API + '/workspaces/' + selectedWsId + '/configs/' + id, {
+            method: 'DELETE',
+            headers: authHeaders(),
+        });
+        if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            toast('Error: ' + (d.error || 'Could not delete'), 'error');
+            return;
+        }
+        toast('Config deleted', 'success');
+        loadWsConfigs(selectedWsId);
+    } catch (e) {
+        toast('Failed: ' + e.message, 'error');
     }
 }
 

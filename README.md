@@ -939,6 +939,8 @@ Each workspace has an append-only history of JSON configs. Push a new revision a
 | `GET` / `POST` | `/api/v1/workspaces/{id}/configs` | member | List / push a revision (body must be valid JSON) |
 | `GET` | `/api/v1/workspaces/{id}/configs/latest` | member | Fetch the most recent revision |
 | `GET` / `PUT` / `DELETE` | `/api/v1/workspaces/{id}/configs/{config_id}` | member | Read / update metadata or body / delete |
+| `POST` | `/api/v1/workspaces/{id}/configs/{config_id}/copy` | member of both | Duplicate as a new revision; optional `target_workspace_id` (default: same workspace) and `name` |
+| `POST` | `/api/v1/workspaces/{id}/configs/{config_id}/move` | member of both | Move to `target_workspace_id`, keeping the id |
 
 `susi_client::workspace` provides a typed Rust client (sync + async) over the workspace and config endpoints.
 

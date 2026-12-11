@@ -151,4 +151,47 @@ impl LicenseDb {
         Ok(affected > 0)
     }
 
+    /// Copy a revision into `dst_workspace` as a new revision. Returns the new
+    /// id, or `None` when the source does not exist.
+    pub fn copy_config_revision(
+        &self,
+        src_workspace: &str,
+        id: i64,
+        dst_workspace: &str,
+        name: Option<&str>,
+        author: &str,
+    ) -> Result<Option<i64>, LicenseError> {
+        let affected = self
+            .conn
+            .execute(
+                "INSERT INTO config_revisions (workspace_id, version, config_json, name, description, author, created_at)
+                 SELECT ?3, (SELECT COALESCE(MAX(version), -1) + 1 FROM config_revisions WHERE workspace_id = ?3),
+                        config_json, COALESCE(?4, name), description, ?5, ?6
+                 FROM config_revisions WHERE workspace_id = ?1 AND id = ?2",
+                params![src_workspace, id, dst_workspace, name, author, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| LicenseError::Other(format!("DB copy config: {}", e)))?;
+        Ok((affected > 0).then(|| self.conn.last_insert_rowid()))
+    }
+
+    /// Move a revision to `dst_workspace`, keeping its id. It takes the next
+    /// version number there.
+    pub fn move_config_revision(
+        &self,
+        src_workspace: &str,
+        id: i64,
+        dst_workspace: &str,
+    ) -> Result<bool, LicenseError> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE config_revisions SET workspace_id = ?3,
+                    version = (SELECT COALESCE(MAX(version), -1) + 1 FROM config_revisions WHERE workspace_id = ?3)
+                 WHERE workspace_id = ?1 AND id = ?2",
+                params![src_workspace, id, dst_workspace],
+            )
+            .map_err(|e| LicenseError::Other(format!("DB move config: {}", e)))?;
+        Ok(affected > 0)
+    }
+
 }
