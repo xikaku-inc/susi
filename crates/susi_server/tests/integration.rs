@@ -3711,6 +3711,128 @@ fn test_admin_non_member_has_full_workspace_access() {
     assert_eq!(resp.status().as_u16(), 403, "non-admin non-member must be denied");
 }
 
+/// Members can duplicate and move configs between workspaces they belong to.
+/// A move keeps the config id; the target must also be one of their workspaces.
+#[test]
+fn test_config_copy_and_move() {
+    let server = TestServer::start();
+    let admin = server.admin_token();
+    let client = server.http();
+
+    let mk_ws = |name: &str| {
+        client
+            .post(format!("{}/workspaces", server.api_url))
+            .bearer_auth(&admin)
+            .json(&json!({"name": name, "product": "fusionhub", "description": ""}))
+            .send()
+            .expect("create ws")
+            .json::<Value>()
+            .expect("ws json")["id"]
+            .as_str()
+            .expect("ws id")
+            .to_string()
+    };
+    let (ws_a, ws_b, ws_c) = (mk_ws("Cfg A"), mk_ws("Cfg B"), mk_ws("Cfg C"));
+
+    client
+        .post(format!("{}/auth/users", server.api_url))
+        .bearer_auth(&admin)
+        .json(&json!({"username": "cfg_user", "email": "cfg_user@example.com", "role": "user", "password": "cfgpass123"}))
+        .send()
+        .expect("create user")
+        .error_for_status()
+        .expect("create user ok");
+    for ws in [&ws_a, &ws_b] {
+        client
+            .post(format!("{}/workspaces/{}/members", server.api_url, ws))
+            .bearer_auth(&admin)
+            .json(&json!({"username": "cfg_user"}))
+            .send()
+            .expect("add member")
+            .error_for_status()
+            .expect("add member ok");
+    }
+    let jwt = client
+        .post(format!("{}/auth/change-password", server.api_url))
+        .bearer_auth(server.login_token("cfg_user", "cfgpass123"))
+        .json(&json!({"current_password": "cfgpass123", "new_password": "cfgpass456"}))
+        .send()
+        .expect("change pw")
+        .error_for_status()
+        .expect("change pw ok")
+        .json::<Value>()
+        .expect("json")["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    let id = client
+        .post(format!("{}/workspaces/{}/configs", server.api_url, ws_a))
+        .bearer_auth(&admin)
+        .json(&json!({"config_json": "{\"k\":1}", "name": "orig", "description": "d"}))
+        .send()
+        .expect("push config")
+        .json::<Value>()
+        .expect("json")["id"]
+        .as_i64()
+        .expect("id");
+
+    let post = |path: String, body: Value| {
+        client.post(format!("{}{}", server.api_url, path)).bearer_auth(&jwt).json(&body).send().expect("post")
+    };
+    let get = |ws: &str, id: i64| {
+        client.get(format!("{}/workspaces/{}/configs/{}", server.api_url, ws, id)).bearer_auth(&jwt).send().expect("get")
+    };
+    let count = |ws: &str| {
+        client.get(format!("{}/workspaces/{}/configs", server.api_url, ws)).bearer_auth(&admin).send().expect("list")
+            .json::<Value>().expect("json")["configs"].as_array().expect("configs").len()
+    };
+
+    // Duplicate in place keeps name and body; the duplicating user is the author.
+    let resp = post(format!("/workspaces/{}/configs/{}/copy", ws_a, id), json!({}));
+    assert_eq!(resp.status().as_u16(), 201);
+    let dup = resp.json::<Value>().expect("json");
+    assert_eq!(dup["workspace_id"], json!(ws_a));
+    let rev = get(&ws_a, dup["id"].as_i64().unwrap()).json::<Value>().expect("json");
+    assert_eq!((&rev["name"], &rev["config_json"], &rev["author"]), (&json!("orig"), &json!("{\"k\":1}"), &json!("cfg_user")));
+
+    // Duplicate into another member workspace under a new name.
+    let resp = post(format!("/workspaces/{}/configs/{}/copy", ws_a, id), json!({"target_workspace_id": ws_b, "name": "b copy"}));
+    assert_eq!(resp.status().as_u16(), 201);
+    let rev = get(&ws_b, resp.json::<Value>().unwrap()["id"].as_i64().unwrap()).json::<Value>().expect("json");
+    assert_eq!((&rev["name"], &rev["description"]), (&json!("b copy"), &json!("d")));
+
+    // Not a member of the target: both copy and move are refused.
+    let resp = post(format!("/workspaces/{}/configs/{}/copy", ws_a, id), json!({"target_workspace_id": ws_c}));
+    assert_eq!(resp.status().as_u16(), 403);
+    let resp = post(format!("/workspaces/{}/configs/{}/move", ws_a, id), json!({"target_workspace_id": ws_c}));
+    assert_eq!(resp.status().as_u16(), 403);
+    assert_eq!(count(&ws_c), 0);
+
+    let resp = post(format!("/workspaces/{}/configs/{}/move", ws_a, id), json!({"target_workspace_id": ws_a}));
+    assert_eq!(resp.status().as_u16(), 400);
+
+    // Site admin moving to a workspace that does not exist gets 404, not a DB error.
+    let resp = client
+        .post(format!("{}/workspaces/{}/configs/{}/move", server.api_url, ws_a, id))
+        .bearer_auth(&admin)
+        .json(&json!({"target_workspace_id": "no-such-ws"}))
+        .send()
+        .expect("post");
+    assert_eq!(resp.status().as_u16(), 404);
+
+    // Move keeps the id. B already has a config, so version numbering must not collide.
+    let resp = post(format!("/workspaces/{}/configs/{}/move", ws_a, id), json!({"target_workspace_id": ws_b}));
+    assert!(resp.status().is_success(), "move: {}", resp.text().unwrap_or_default());
+    assert_eq!(get(&ws_a, id).status().as_u16(), 404);
+    let rev = get(&ws_b, id).json::<Value>().expect("json");
+    assert_eq!((&rev["name"], &rev["author"]), (&json!("orig"), &json!("admin")));
+    assert_eq!((count(&ws_a), count(&ws_b)), (1, 2));
+
+    let resp = post(format!("/workspaces/{}/configs/{}/move", ws_a, id), json!({"target_workspace_id": ws_b}));
+    assert_eq!(resp.status().as_u16(), 404);
+}
+
 /// Admins can promote a user to admin and demote them back, but cannot change
 /// their own role (self-lockout guard). Invalid roles and unknown users are
 /// rejected.
