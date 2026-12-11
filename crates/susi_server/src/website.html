@@ -820,8 +820,8 @@ div.grid.cols-6 { --cols: 6; }
 /* Contact form */
 .contact-form { margin: 24px 0; max-width: 560px; display: flex; flex-direction: column; gap: 12px; }
 .contact-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text2); }
-.contact-form input, .contact-form textarea { padding: 8px 10px; background: var(--bg); color: var(--text1); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; font-size: 14px; }
-.contact-form input:focus, .contact-form textarea:focus { outline: none; border-color: var(--accent); }
+.contact-form input, .contact-form textarea, .contact-form select { padding: 8px 10px; background: var(--bg); color: var(--text1); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; font-size: 14px; }
+.contact-form input:focus, .contact-form textarea:focus, .contact-form select:focus { outline: none; border-color: var(--accent); }
 .contact-form textarea { min-height: 140px; resize: vertical; }
 .contact-form .hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
 .contact-form .note { font-size: 12px; color: var(--text2); }
@@ -3649,6 +3649,7 @@ function buildContactForm(slot, cfg) {
     }
     slot.innerHTML =
         '<form class="contact-form" novalidate>'
+        + '<label class="topic-field">Inquiry type<select name="topic" required><option value=""></option></select></label>'
         + '<label>Your name<input type="text" name="name" required maxlength="200" autocomplete="name"></label>'
         + '<label>Company<input type="text" name="company" required maxlength="200" autocomplete="organization"></label>'
         + '<label>Email address<input type="email" name="email" required maxlength="320" autocomplete="email"></label>'
@@ -3665,6 +3666,9 @@ function buildContactForm(slot, cfg) {
     const form = slot.querySelector('form');
     const status = form.querySelector('.status');
     const tsSlot = form.querySelector('.turnstile-slot');
+    const topics = cfg.topics || [];
+    if (topics.length) topics.forEach(label => form.elements.topic.add(new Option(label, label)));
+    else form.querySelector('.topic-field').remove();
     let tsWidgetId = null;
     let tsToken = '';
 
@@ -3703,10 +3707,11 @@ function buildContactForm(slot, cfg) {
             email: (fd.get('email') || '').toString().trim(),
             subject: (fd.get('subject') || '').toString().trim(),
             message: (fd.get('message') || '').toString().trim(),
+            topic: (fd.get('topic') || '').toString(),
             website: (fd.get('website') || '').toString(),
             turnstile_token: tsToken,
         };
-        if (!payload.name || !payload.company || !payload.email || !payload.subject || !payload.message) {
+        if ((topics.length && !payload.topic) || !payload.name || !payload.company || !payload.email || !payload.subject || !payload.message) {
             status.className = 'status err';
             status.textContent = 'Please fill in all fields.';
             return;

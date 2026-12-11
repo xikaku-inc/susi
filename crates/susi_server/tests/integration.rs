@@ -6763,6 +6763,92 @@ fn test_contact_form_requires_all_fields() {
     assert_ne!(status, 400, "complete submission must pass validation");
 }
 
+/// A site admin configures the contact form for their own site: recipient
+/// and inquiry types are validated, and visitors only ever see the labels.
+#[test]
+fn test_site_admin_configures_contact_form() {
+    let server = TestServer::start();
+    let admin = server.admin_token();
+    let http = server.http();
+    let api = &server.api_url;
+
+    http.post(format!("{}/auth/users", api)).bearer_auth(&admin)
+        .json(&json!({
+            "username": "editor", "email": "editor@example.com", "role": "site_admin",
+            "first_name": "Eddy", "last_name": "Editor", "password": "editorpw123", "sites": ["lpr"],
+        }))
+        .send().expect("create editor").error_for_status().expect("editor ok");
+    let editor = server.elevated_token("editor", "editorpw123");
+
+    let put = |token: &str, site: &str, body: Value| {
+        http.put(format!("{}/site/admin/settings?site={}", api, site)).bearer_auth(token)
+            .json(&body).send().expect("put settings").status().as_u16()
+    };
+    let topics = |site: &str| {
+        http.get(format!("{}/contact/config?site={}", api, site)).send().expect("config")
+            .json::<Value>().expect("config json")["topics"].clone()
+    };
+
+    assert_eq!(topics("lpr"), json!([]));
+    assert_eq!(put(&editor, "xikaku", json!({ "contact_email": "sales@example.com" })), 403);
+    assert_eq!(put(&editor, "lpr", json!({ "contact_email": "not-an-address" })), 400);
+    assert_eq!(put(&editor, "lpr", json!({ "contact_topics": "Sales" })), 400);
+    assert_eq!(put(&editor, "lpr", json!({ "contact_topics": "Sales = a@example.com\nSales = b@example.com" })), 400);
+    assert_eq!(put(&editor, "lpr", json!({
+        "contact_email": "info@example.com",
+        "contact_topics": "Technical support = support@example.com\nSales = sales@example.com",
+    })), 200);
+
+    assert_eq!(topics("lpr"), json!(["Technical support", "Sales"]));
+    assert_eq!(topics("xikaku"), json!([]), "inquiry types are per site");
+    let config = http.get(format!("{}/contact/config?site=lpr", api)).send().expect("config").text().unwrap();
+    assert!(!config.contains("example.com"), "recipients must not reach visitors: {}", config);
+
+    let stored: Value = http.get(format!("{}/site/admin/settings?site=lpr", api)).bearer_auth(&editor)
+        .send().expect("get settings").json().expect("settings json");
+    assert_eq!(stored["contact_email"], json!("info@example.com"));
+
+    assert_eq!(put(&editor, "lpr", json!({ "contact_topics": "" })), 200);
+    assert_eq!(topics("lpr"), json!([]));
+}
+
+/// With inquiry types defined, a submission must name one of them.
+#[test]
+fn test_contact_form_requires_a_known_inquiry_type() {
+    let server = TestServer::start_with_env(&[
+        ("SUSI_SMTP_HOST", "127.0.0.1"),
+        ("SUSI_SMTP_PORT", "1"),
+        ("SUSI_SMTP_USER", "user"),
+        ("SUSI_SMTP_PASSWORD", "pass"),
+        ("SUSI_SMTP_FROM_ADDR", "noreply@example.com"),
+    ]);
+    let admin = server.admin_token();
+    let http = server.http();
+    http.put(format!("{}/site/admin/settings?site=lpr", server.api_url)).bearer_auth(&admin)
+        .json(&json!({ "contact_topics": "Technical support = support@example.com\nSales = sales@example.com" }))
+        .send().expect("put settings").error_for_status().expect("settings ok");
+
+    let submit = |topic: Option<&str>| {
+        let mut body = json!({
+            "name": "Jane Doe",
+            "company": "Acme Robotics",
+            "email": "jane@acme.example",
+            "subject": "Sensor evaluation",
+            "message": "We would like to evaluate your IMU line.",
+        });
+        if let Some(t) = topic { body["topic"] = json!(t); }
+        http.post(format!("{}/contact?site=lpr", server.api_url)).json(&body).send().expect("submit contact")
+    };
+
+    // Rate limit is 3/hour per IP, so this test gets exactly three shots.
+    let resp = submit(None);
+    assert_eq!(resp.status().as_u16(), 400, "a missing inquiry type must be rejected");
+    assert!(resp.text().unwrap_or_default().contains("inquiry type"));
+    assert_eq!(submit(Some("support@evil.example")).status().as_u16(), 400, "an unknown inquiry type must be rejected");
+    // A known type clears validation; delivery then fails against the dead SMTP port.
+    assert_ne!(submit(Some("Sales")).status().as_u16(), 400, "a known inquiry type must pass validation");
+}
+
 /// Newsletter consent: defaults to off, is settable by the user and by an
 /// admin, is visible on both the self-serve and admin read surfaces, and the
 /// bulk endpoint flips a cohort in one call. The two read surfaces are

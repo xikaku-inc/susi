@@ -2115,6 +2115,14 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                     <label for="siteSetLogoHeight">Top bar logo height (px)</label>
                     <input type="number" id="siteSetLogoHeight" min="16" max="120" style="width:180px;">
                 </div>
+                <div class="form-row">
+                    <label for="siteSetContactEmail">Contact form recipient</label>
+                    <input type="text" id="siteSetContactEmail" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')">
+                </div>
+                <div class="form-row">
+                    <label for="siteSetContactTopics">Contact form inquiry types (Label = email, one per line)</label>
+                    <textarea id="siteSetContactTopics" rows="4" spellcheck="false"></textarea>
+                </div>
                 <div class="form-row" id="siteSetAccessPasswordRow">
                     <label for="siteSetAccessPassword">Site password</label>
                     <input type="text" id="siteSetAccessPassword" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" style="width:180px;">
@@ -7274,6 +7282,8 @@ async function loadSiteSettings() {
         document.getElementById('siteSetNoTopbar').checked = s.no_topbar === '1';
         document.getElementById('siteSetSidebarLogo').checked = s.sidebar_logo === '1';
         document.getElementById('siteSetLogoHeight').value = s.logo_height || '';
+        document.getElementById('siteSetContactEmail').value = s.contact_email || '';
+        document.getElementById('siteSetContactTopics').value = s.contact_topics || '';
         document.getElementById('siteSetAccessPassword').value = s.access_password || '';
         document.getElementById('siteSetAccessPasswordRow').style.display = canSetSitePassword() ? '' : 'none';
     } catch (e) {
@@ -7373,6 +7383,8 @@ async function saveSiteSettings() {
         logo_image: siteLogoImage,
         logo_dark_image: siteLogoDarkImage,
         favicon_image: siteFaviconImage,
+        contact_email: document.getElementById('siteSetContactEmail').value.trim(),
+        contact_topics: document.getElementById('siteSetContactTopics').value.trim(),
     };
     if (canSetSitePassword()) body.access_password = document.getElementById('siteSetAccessPassword').value.trim();
     try {

@@ -3115,6 +3115,11 @@ pub const SETTING_LOGO_HEIGHT: &str = "logo_height";
 /// Body font preset: "mono" / "serif" / "inter"; empty = the compiled-in sans stack.
 pub const SETTING_FONT: &str = "font";
 pub const SETTING_ACCESS_PASSWORD: &str = "access_password";
+/// Contact-form recipient; empty = the site definition's contact email.
+pub const SETTING_CONTACT_EMAIL: &str = "contact_email";
+/// Contact-form inquiry types, one `Label = address` per line; empty = no
+/// type field, everything goes to the contact-form recipient.
+pub const SETTING_CONTACT_TOPICS: &str = "contact_topics";
 
 /// Self-hosted Inter variable font (served from /docs/, see main.rs). The
 /// Latin slice is preloaded; Latin-ext only downloads when a page uses it.
@@ -3618,6 +3623,8 @@ const KNOWN_SITE_SETTING_KEYS: &[&str] = &[
     SETTING_FAVICON_IMAGE,
     SETTING_FONT,
     SETTING_ACCESS_PASSWORD,
+    SETTING_CONTACT_EMAIL,
+    SETTING_CONTACT_TOPICS,
 ];
 
 pub async fn handle_admin_get_site_settings(
@@ -3705,6 +3712,17 @@ pub async fn handle_admin_put_site_settings(
             }
             if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
                 return Err(error_response(StatusCode::BAD_REQUEST, "access_password must be at most 128 characters"));
+            }
+        } else if k == SETTING_CONTACT_EMAIL {
+            if !trimmed.is_empty() && !crate::contact::is_recipient(trimmed) {
+                return Err(error_response(StatusCode::BAD_REQUEST, "contact_email must be an email address"));
+            }
+        } else if k == SETTING_CONTACT_TOPICS {
+            if crate::contact::parse_topics(trimmed).is_none() {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "contact_topics must be unique \"Label = email\" lines (max 20)",
+                ));
             }
         } else if k == SETTING_FONT {
             if !matches!(trimmed, "" | "mono" | "serif" | "inter") {

@@ -5,11 +5,11 @@
 //!   - Cloudflare Turnstile siteverify (when SUSI_TURNSTILE_SECRET is set)
 //!   - per-IP sliding-window rate limit (3 / hour)
 //!   - every field mandatory (name, company, email, subject, message)
+//!   - recipients come from site settings only, never from the request
 //!   - field length caps + minimum body length
 //!   - sender email syntactically validated; no HTML in outbound mail body
 //!
-//! Disabled (returns 503) if `SUSI_CONTACT_TO_ADDR` is empty or SMTP isn't
-//! configured.
+//! Disabled (returns 503) if no recipient is configured or SMTP isn't.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::sites::SiteConfig;
-use crate::website::{resolve_site, SiteQuery};
+use crate::sites::{self, SiteConfig};
+use crate::website::{resolve_site, SiteQuery, SETTING_CONTACT_EMAIL, SETTING_CONTACT_TOPICS};
 use crate::{
     check_ip_rate_limit, client_ip, error_response, AppState, ErrorResponse,
 };
@@ -38,6 +38,8 @@ const MAX_EMAIL: usize = 320; // RFC 5321 max
 const MAX_SUBJECT: usize = 200;
 const MAX_MESSAGE: usize = 8000;
 const MIN_MESSAGE: usize = 10;
+const MAX_TOPICS: usize = 20;
+const MAX_TOPIC_LABEL: usize = 100;
 
 #[derive(Deserialize)]
 pub struct ContactRequest {
@@ -51,6 +53,9 @@ pub struct ContactRequest {
     pub subject: String,
     #[serde(default)]
     pub message: String,
+    /// Inquiry type label; required when the site defines inquiry types.
+    #[serde(default)]
+    pub topic: String,
     /// Honeypot - must be empty. Real browsers don't fill hidden inputs;
     /// dumb spambots happily fill anything that looks like a form field.
     #[serde(default)]
@@ -60,14 +65,62 @@ pub struct ContactRequest {
     pub turnstile_token: String,
 }
 
-/// The recipient for a site's contact form: the site's configured
-/// contact_email, or the global SUSI_CONTACT_TO_ADDR when unset.
-fn to_addr_for(state: &AppState, site: &SiteConfig) -> String {
-    if site.contact_email.is_empty() {
-        state.contact_to_addr.clone()
-    } else {
-        site.contact_email.to_string()
+/// Where a site's contact form delivers: a fallback recipient plus optional
+/// inquiry types, each routed to its own address.
+struct Routing {
+    default_to: String,
+    topics: Vec<(String, String)>,
+}
+
+impl Routing {
+    fn enabled(&self) -> bool {
+        !self.default_to.is_empty() || !self.topics.is_empty()
     }
+
+    /// With inquiry types defined the visitor must pick one of them.
+    fn recipient(&self, topic: &str) -> Option<&str> {
+        if self.topics.is_empty() {
+            Some(&self.default_to)
+        } else {
+            self.topics.iter().find(|(label, _)| label == topic).map(|(_, addr)| addr.as_str())
+        }
+    }
+}
+
+/// Parse the `contact_topics` setting: one `Label = address` per line.
+pub(crate) fn parse_topics(raw: &str) -> Option<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (label, addr) = line.rsplit_once('=')?;
+        let (label, addr) = (label.trim(), addr.trim());
+        if label.is_empty()
+            || label.len() > MAX_TOPIC_LABEL
+            || label.chars().any(char::is_control)
+            || !is_recipient(addr)
+            || out.iter().any(|(l, _)| l == label)
+        {
+            return None;
+        }
+        out.push((label.to_string(), addr.to_string()));
+    }
+    (out.len() <= MAX_TOPICS).then_some(out)
+}
+
+pub(crate) fn is_recipient(addr: &str) -> bool {
+    is_email_like(addr) && addr.len() <= MAX_EMAIL
+}
+
+/// The fallback recipient is the site's `contact_email` setting, then the
+/// site definition's contact email, then the global SUSI_CONTACT_TO_ADDR.
+fn routing_for(state: &AppState, site: &SiteConfig) -> Routing {
+    let setting = |key: &str| {
+        state.db.lock().get_site_setting(&sites::setting_key(site, key)).ok().flatten().unwrap_or_default()
+    };
+    let default_to = [setting(SETTING_CONTACT_EMAIL), site.contact_email.to_string()]
+        .into_iter()
+        .find(|a| !a.is_empty())
+        .unwrap_or_else(|| state.contact_to_addr.clone());
+    Routing { default_to, topics: parse_topics(&setting(SETTING_CONTACT_TOPICS)).unwrap_or_default() }
 }
 
 pub async fn handle_get_config(
@@ -75,14 +128,14 @@ pub async fn handle_get_config(
     headers: HeaderMap,
     Query(sq): Query<SiteQuery>,
 ) -> Json<serde_json::Value> {
-    let to_addr = match resolve_site(&headers, &sq) {
-        Ok(site) => to_addr_for(&state, site),
-        Err(_) => state.contact_to_addr.clone(),
+    let routing = match resolve_site(&headers, &sq) {
+        Ok(site) => routing_for(&state, site),
+        Err(_) => Routing { default_to: state.contact_to_addr.clone(), topics: Vec::new() },
     };
-    let enabled = !to_addr.is_empty() && state.email.is_some();
     Json(json!({
-        "enabled": enabled,
+        "enabled": routing.enabled() && state.email.is_some(),
         "turnstile_site_key": state.turnstile_site_key,
+        "topics": routing.topics.iter().map(|(label, _)| label).collect::<Vec<_>>(),
     }))
 }
 
@@ -94,8 +147,8 @@ pub async fn handle_submit(
     Json(req): Json<ContactRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let site = resolve_site(&headers, &sq)?;
-    let to_addr = to_addr_for(&state, site);
-    if to_addr.is_empty() || state.email.is_none() {
+    let routing = routing_for(&state, site);
+    if !routing.enabled() || state.email.is_none() {
         return Err(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Contact form is not configured on this server",
@@ -142,6 +195,10 @@ pub async fn handle_submit(
             "Message must be between 10 and 8000 characters",
         ));
     }
+    let topic = if routing.topics.is_empty() { "" } else { req.topic.trim() };
+    let Some(to_addr) = routing.recipient(topic) else {
+        return Err(error_response(StatusCode::BAD_REQUEST, "Invalid inquiry type"));
+    };
 
     if !state.turnstile_secret.is_empty() {
         if req.turnstile_token.is_empty() {
@@ -159,7 +216,12 @@ pub async fn handle_submit(
     }
 
     let email_service = state.email.clone().expect("checked above");
-    let mail_subject = format!("[{}] {}", site.name, subject);
+    let (subject_tag, topic_line) = if topic.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (format!(" - {}", topic), format!("Type:    {}\n", topic))
+    };
+    let mail_subject = format!("[{}{}] {}", site.name, subject_tag, subject);
     let body = format!(
         "New contact-form submission\n\
          ---------------------------\n\
@@ -167,6 +229,7 @@ pub async fn handle_submit(
          Company: {company}\n\
          Email:   {email}\n\
          Subject: {subject}\n\
+         {topic_line}\
          IP:      {ip}\n\n\
          Message:\n\
          {message}\n",
@@ -174,6 +237,7 @@ pub async fn handle_submit(
         company = company,
         email = email,
         subject = subject,
+        topic_line = topic_line,
         ip = ip,
         message = message,
     );
@@ -184,7 +248,7 @@ pub async fn handle_submit(
     // are valid (visitor's domain wouldn't authorize us as a sender).
     let sender_name = format!("{} Contact", site.name);
     if let Err(e) = email_service
-        .send_html_as(&sender_name, &to_addr, &mail_subject, &body, &html_escape(&body).replace('\n', "<br>\n"))
+        .send_html_as(&sender_name, to_addr, &mail_subject, &body, &html_escape(&body).replace('\n', "<br>\n"))
         .await
     {
         log::error!("Contact form email send failed: {:#}", e);
@@ -270,4 +334,39 @@ fn html_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topics_route_to_their_own_recipient() {
+        let topics = parse_topics("Sales = sales@example.com\n\n Technical support=support@example.com \n").unwrap();
+        let routing = Routing { default_to: "info@example.com".into(), topics };
+        assert_eq!(routing.recipient("Sales"), Some("sales@example.com"));
+        assert_eq!(routing.recipient("Technical support"), Some("support@example.com"));
+        assert_eq!(routing.recipient(""), None);
+        assert_eq!(routing.recipient("Other"), None);
+
+        let plain = Routing { default_to: "info@example.com".into(), topics: Vec::new() };
+        assert_eq!(plain.recipient(""), Some("info@example.com"));
+        assert!(!Routing { default_to: String::new(), topics: Vec::new() }.enabled());
+    }
+
+    #[test]
+    fn malformed_topics_are_rejected() {
+        assert_eq!(parse_topics("").unwrap().len(), 0);
+        for bad in [
+            "Sales",
+            "= sales@example.com",
+            "Sales = not-an-address",
+            "Sales = a@example.com, b@example.com",
+            "Sales = a@example.com\nSales = b@example.com",
+        ] {
+            assert!(parse_topics(bad).is_none(), "{:?} must be rejected", bad);
+        }
+        let many: String = (0..=MAX_TOPICS).map(|i| format!("T{} = a@example.com\n", i)).collect();
+        assert!(parse_topics(&many).is_none());
+    }
 }
