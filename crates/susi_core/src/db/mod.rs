@@ -3207,6 +3207,32 @@ mod tests {
         assert_eq!(db.list_config_revisions("ws-1").unwrap().len(), 0);
     }
 
+    #[test]
+    fn test_copy_and_move_config_revision() {
+        let db = test_db();
+        db.create_workspace("ws-1", "One", "", "", "admin").unwrap();
+        db.create_workspace("ws-2", "Two", "", "", "admin").unwrap();
+        let a = db.push_config_revision("ws-1", r#"{"a":1}"#, "A", "desc", "alice").unwrap();
+        db.push_config_revision("ws-2", "{}", "B", "", "alice").unwrap();
+
+        let c = db.copy_config_revision("ws-1", a, "ws-1", None, "bob").unwrap().unwrap();
+        let rev = db.get_config_revision("ws-1", c).unwrap().unwrap();
+        assert_eq!((rev.1.as_str(), rev.2.as_str(), rev.3.as_str(), rev.4.as_str()), (r#"{"a":1}"#, "A", "desc", "bob"));
+
+        let d = db.copy_config_revision("ws-1", a, "ws-2", Some("A2"), "bob").unwrap().unwrap();
+        assert_eq!(db.get_config_revision("ws-2", d).unwrap().unwrap().2, "A2");
+        assert!(db.copy_config_revision("ws-2", a, "ws-1", None, "bob").unwrap().is_none());
+
+        // ws-2 already holds versions 0 and 1, so the move must not collide.
+        assert!(db.move_config_revision("ws-1", a, "ws-2").unwrap());
+        assert!(db.get_config_revision("ws-1", a).unwrap().is_none());
+        let moved = db.get_config_revision("ws-2", a).unwrap().unwrap();
+        assert_eq!((moved.2.as_str(), moved.4.as_str()), ("A", "alice"));
+        assert!(!db.move_config_revision("ws-1", a, "ws-2").unwrap());
+        assert_eq!(db.list_config_revisions("ws-1").unwrap().len(), 1);
+        assert_eq!(db.list_config_revisions("ws-2").unwrap().len(), 3);
+    }
+
     // -----------------------------------------------------------------------
     // Config revision tests
     // -----------------------------------------------------------------------

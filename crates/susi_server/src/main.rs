@@ -2732,6 +2732,17 @@ struct UpdateConfigRequest {
     config_json: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CopyConfigRequest {
+    target_workspace_id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MoveConfigRequest {
+    target_workspace_id: String,
+}
+
 
 
 
@@ -3518,6 +3529,8 @@ async fn main() -> Result<()> {
         .route("/api/v1/workspaces/{id}/configs", get(workspaces::handle_list_configs).post(workspaces::handle_push_config))
         .route("/api/v1/workspaces/{id}/configs/latest", get(workspaces::handle_get_latest_config))
         .route("/api/v1/workspaces/{id}/configs/{config_id}", get(workspaces::handle_get_config).put(workspaces::handle_update_config).delete(workspaces::handle_delete_config))
+        .route("/api/v1/workspaces/{id}/configs/{config_id}/copy", post(workspaces::handle_copy_config))
+        .route("/api/v1/workspaces/{id}/configs/{config_id}/move", post(workspaces::handle_move_config))
         // FusionHub federation: shared channel secret + peer registry
         .route("/api/v1/workspaces/{id}/federation", get(workspaces::handle_get_workspace_federation))
         .route("/api/v1/workspaces/{id}/federation/rotate", post(workspaces::handle_rotate_workspace_federation))

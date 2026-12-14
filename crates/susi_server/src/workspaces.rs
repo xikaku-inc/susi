@@ -362,6 +362,69 @@ pub(crate) async fn handle_delete_config(
     Ok(Json(serde_json::json!({ "status": "OK" })))
 }
 
+pub(crate) async fn handle_copy_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((workspace_id, config_id)): Path<(String, i64)>,
+    Json(req): Json<CopyConfigRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_password_changed(&state, &principal)?;
+
+    let target = req.target_workspace_id.unwrap_or_else(|| workspace_id.clone());
+    let db = state.db.lock();
+    require_config_transfer_access(&db, &workspace_id, &target, &principal.username)?;
+
+    let id = db.copy_config_revision(&workspace_id, config_id, &target, req.name.as_deref(), &principal.username)
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Config revision not found"))?;
+
+    Ok((StatusCode::CREATED, Json(serde_json::json!({
+        "id": id,
+        "workspace_id": target,
+    }))))
+}
+
+pub(crate) async fn handle_move_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((workspace_id, config_id)): Path<(String, i64)>,
+    Json(req): Json<MoveConfigRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_password_changed(&state, &principal)?;
+
+    if req.target_workspace_id == workspace_id {
+        return Err(error_response(StatusCode::BAD_REQUEST, "Config is already in this workspace"));
+    }
+    let db = state.db.lock();
+    require_config_transfer_access(&db, &workspace_id, &req.target_workspace_id, &principal.username)?;
+
+    if !db.move_config_revision(&workspace_id, config_id, &req.target_workspace_id)
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    {
+        return Err(error_response(StatusCode::NOT_FOUND, "Config revision not found"));
+    }
+
+    Ok(Json(serde_json::json!({ "status": "OK" })))
+}
+
+fn require_config_transfer_access(
+    db: &LicenseDb,
+    source: &str,
+    target: &str,
+    username: &str,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let ise = |e: susi_core::error::LicenseError| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    for ws in [source, target] {
+        db.workspace_access(ws, username).map_err(ise)?
+            .ok_or_else(|| error_response(StatusCode::FORBIDDEN, "Not a member of this workspace"))?;
+    }
+    db.get_workspace(target).map_err(ise)?
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Workspace not found"))?;
+    Ok(())
+}
+
 pub(crate) async fn handle_init_recording(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
