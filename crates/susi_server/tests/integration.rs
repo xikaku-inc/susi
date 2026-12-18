@@ -1985,11 +1985,12 @@ fn test_release_download_product_entitlement() {
     assert_eq!(list(None, Some(&user_jwt)), 403);
     assert_eq!(list(None, Some(&admin)), 200);
 
-    // Membership in a workspace scoped to the product opens the gate.
+    // Membership in a workspace scoped to the product opens the gate. A
+    // workspace lists its products by slug or display name.
     let ws_id = client
         .post(format!("{}/workspaces", server.api_url))
         .bearer_auth(&admin)
-        .json(&json!({"name": "Staff", "product": "otherprod", "description": ""}))
+        .json(&json!({"name": "Staff", "product": "FusionHub, Other Product", "description": ""}))
         .send()
         .expect("create workspace")
         .json::<Value>()

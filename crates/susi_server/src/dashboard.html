@@ -1094,10 +1094,10 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                         <span class="field-label">Name</span>
                         <input type="text" id="wsEditName" autocomplete="off">
                     </label>
-                    <label style="display:flex;flex-direction:column;gap:4px;">
-                        <span class="field-label">Product</span>
-                        <input type="text" id="wsEditProduct" autocomplete="off">
-                    </label>
+                    <div style="display:flex;flex-direction:column;gap:4px;">
+                        <span class="field-label">Products</span>
+                        <div id="wsEditProduct" style="display:flex;flex-direction:column;gap:6px;"></div>
+                    </div>
                     <label style="display:flex;flex-direction:column;gap:4px;">
                         <span class="field-label">Description</span>
                         <textarea id="wsEditDesc" rows="3" style="resize:vertical;"></textarea>
@@ -2576,8 +2576,8 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                 <input type="text" id="wsCreateName">
             </div>
             <div class="form-row">
-                <label>Product</label>
-                <input type="text" id="wsCreateProduct">
+                <label>Products</label>
+                <div id="wsCreateProduct" style="display:flex;flex-direction:column;gap:6px;"></div>
             </div>
             <div class="form-row">
                 <label>Description (optional)</label>
@@ -6017,6 +6017,36 @@ async function loadProducts() {
     }
 }
 
+// A workspace's product field is a comma-separated list of product slugs;
+// older rows hold a display name instead.
+function wsProductTokens(value) {
+    return (value || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function wsProductMatch(token) {
+    const t = token.toLowerCase();
+    return products.find(p => p.slug.toLowerCase() === t || (p.name || '').trim().toLowerCase() === t);
+}
+
+function wsProductLabel(value) {
+    return wsProductTokens(value).map(t => (wsProductMatch(t) || { name: t }).name).join(', ');
+}
+
+// Tokens matching no catalog product stay listed so saving keeps them.
+function renderWsProductChecks(id, value) {
+    const tokens = wsProductTokens(value);
+    const chosen = new Set(tokens.map(t => (wsProductMatch(t) || { slug: t }).slug));
+    const unknown = tokens.filter(t => !wsProductMatch(t)).map(t => ({ slug: t, name: t }));
+    document.getElementById(id).innerHTML = products.concat(unknown).map(p =>
+        '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;">' +
+        '<input type="checkbox" value="' + esc(p.slug) + '"' + (chosen.has(p.slug) ? ' checked' : '') +
+        ' style="width:auto;margin:0;accent-color:var(--accent);"> ' + esc(p.name || p.slug) + '</label>').join('');
+}
+
+function readWsProductChecks(id) {
+    return [...document.querySelectorAll('#' + id + ' input:checked')].map(i => i.value).join(', ');
+}
+
 function renderProducts() {
     const container = document.getElementById('productsContainer');
     if (products.length === 0) {
@@ -6202,7 +6232,7 @@ function renderWorkspaces() {
                     ${shown.map(ws => `
                         <tr class="ws-row${ws.id === selectedWsId ? ' selected' : ''}" onclick="location.hash='#/workspaces/${encodeURIComponent(ws.id)}'">
                             <td style="font-weight:600;">${esc(ws.name)}</td>
-                            <td>${ws.product ? `<span class="badge active">${esc(ws.product)}</span>` : ''}</td>
+                            <td>${ws.product ? `<span class="badge active">${esc(wsProductLabel(ws.product))}</span>` : ''}</td>
                             <td style="color:var(--text2);">${ws.description ? esc(ws.description) : ''}</td>
                             <td style="color:var(--text2);">${esc(ws.created_by)}</td>
                         </tr>
@@ -6279,7 +6309,7 @@ async function showWsDetail(id, tab, sub) {
         const ws = await resp.json();
 
         document.getElementById('wsDetailTitle').textContent = ws.name;
-        document.getElementById('wsDetailProduct').textContent = ws.product || '-';
+        document.getElementById('wsDetailProduct').textContent = wsProductLabel(ws.product) || '-';
         document.getElementById('wsDetailDesc').textContent = ws.description || '-';
         document.getElementById('wsDetailCreatedBy').textContent = ws.created_by;
 
@@ -6302,7 +6332,8 @@ async function showWsDetail(id, tab, sub) {
         });
         if (showMemberMgmt) {
             document.getElementById('wsEditName').value = ws.name || '';
-            document.getElementById('wsEditProduct').value = ws.product || '';
+            if (products.length === 0) await loadProducts();
+            renderWsProductChecks('wsEditProduct', ws.product);
             document.getElementById('wsEditDesc').value = ws.description || '';
             document.getElementById('wsEditCreatedBy').value = ws.created_by || '';
             wsMemberNames = new Set(members.map(m => m.username));
@@ -6994,7 +7025,7 @@ async function saveWsProperties() {
             headers: authHeaders(),
             body: JSON.stringify({
                 name,
-                product: document.getElementById('wsEditProduct').value.trim(),
+                product: readWsProductChecks('wsEditProduct'),
                 description: document.getElementById('wsEditDesc').value.trim(),
                 created_by,
             }),
@@ -7035,7 +7066,7 @@ async function deleteWorkspace() {
 
 function showCreateWorkspaceModal() {
     document.getElementById('wsCreateName').value = '';
-    document.getElementById('wsCreateProduct').value = '';
+    renderWsProductChecks('wsCreateProduct', '');
     document.getElementById('wsCreateDesc').value = '';
     document.getElementById('createWorkspaceModal').classList.add('visible');
     setTimeout(() => document.getElementById('wsCreateName').focus(), 50);
@@ -7047,7 +7078,7 @@ function closeCreateWorkspaceModal() {
 
 async function createWorkspace() {
     const name = document.getElementById('wsCreateName').value.trim();
-    const product = document.getElementById('wsCreateProduct').value.trim();
+    const product = readWsProductChecks('wsCreateProduct');
     const description = document.getElementById('wsCreateDesc').value.trim();
     if (!name) { toast('Workspace name is required', 'error'); return; }
     try {

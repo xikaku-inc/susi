@@ -82,23 +82,32 @@ impl LicenseDb {
         }
     }
 
-    /// True when the user belongs to any workspace scoped to `product`. Used
-    /// as a product-entitlement signal for global release downloads.
-    pub fn user_in_product_workspace(
+    /// Products of every workspace the user belongs to, one entry per
+    /// product of each workspace's comma-separated `product` list. Used as a
+    /// product-entitlement signal for global release downloads.
+    pub fn list_workspace_products_for_user(
         &self,
         username: &str,
-        product: &str,
-    ) -> Result<bool, LicenseError> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM workspace_members wm
-                     JOIN workspaces w ON w.id = wm.workspace_id
-                     WHERE wm.username = ?1 AND w.product = ?2)",
-                params![username, product],
-                |r| r.get(0),
+    ) -> Result<Vec<String>, LicenseError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT w.product FROM workspace_members wm
+                 JOIN workspaces w ON w.id = wm.workspace_id
+                 WHERE wm.username = ?1",
             )
-            .map_err(|e| LicenseError::Other(format!("DB query: {}", e)))
+            .map_err(|e| LicenseError::Other(format!("DB prepare: {}", e)))?;
+        let lists: Vec<String> = stmt
+            .query_map(params![username], |r| r.get(0))
+            .map_err(|e| LicenseError::Other(format!("DB query: {}", e)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(lists
+            .iter()
+            .flat_map(|l| l.split(','))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect())
     }
 
 }

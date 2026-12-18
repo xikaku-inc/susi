@@ -2635,8 +2635,10 @@ fn authorize_release_download(
                 .any(|l| !l.revoked && !l.is_expired() && license_covers_product(&db, &l.product, product));
             let entitled = licensed
                 || db
-                    .user_in_product_workspace(&principal.username, product)
-                    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+                    .list_workspace_products_for_user(&principal.username)
+                    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+                    .iter()
+                    .any(|wp| license_covers_product(&db, wp, product));
             if !entitled {
                 return Err(error_response(StatusCode::FORBIDDEN, "No license for this product"));
             }
