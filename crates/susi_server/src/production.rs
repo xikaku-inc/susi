@@ -3,7 +3,7 @@
 //! Stations upload one event per step (programming, calibration, ...) with
 //! `POST /api/v1/production/events`. An event carries a station-minted
 //! `record_id`, so a station can replay its offline queue safely. Uploading
-//! needs the `production` role or an admin; reading is admin-only.
+//! and reading need the `production` role or an admin; deleting is admin-only.
 
 use crate::*;
 use susi_core::db::{NewProductionEvent, PRODUCTION_RESULTS, ROLE_PRODUCTION};
@@ -151,7 +151,7 @@ pub(crate) async fn handle_list_units(
     Query(q): Query<UnitsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_production(&state, &principal)?;
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
     let tz = q.tz_offset_minutes.unwrap_or(0).clamp(-14 * 60, 14 * 60);
@@ -171,7 +171,7 @@ pub(crate) async fn handle_get_unit(
     Path(uid): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = validate_principal(&headers, &state)?;
-    require_admin_full(&state, &principal)?;
+    require_production(&state, &principal)?;
     let db = state.db.lock();
     let unit = db
         .get_production_unit(&uid)

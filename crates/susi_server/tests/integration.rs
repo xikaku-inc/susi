@@ -2329,8 +2329,8 @@ fn test_audit_log_records_admin_actions() {
     assert_eq!(resp.status().as_u16(), 403);
 }
 
-/// Production records: the `production` role uploads and cannot read, admins
-/// read, a replayed record is a no-op and a bad record does not block a batch.
+/// Production records: the `production` role uploads and reads, only admins
+/// delete, a replayed record is a no-op and a bad record does not block a batch.
 #[test]
 fn test_production_records_upload_and_read() {
     let server = TestServer::start();
@@ -2427,8 +2427,13 @@ fn test_production_records_upload_and_read() {
         client.get(format!("{}{}", server.api_url, path)).bearer_auth(token).send().expect("get")
     };
     for path in ["/production/units", "/production/units/001A002B3033510B"] {
-        assert_eq!(get(&station, path).status().as_u16(), 403, "the production role cannot read {path}");
+        assert_eq!(get(&station, path).status().as_u16(), 200, "the production role reads {path}");
+        assert_eq!(get(&customer, path).status().as_u16(), 403, "a plain user cannot read {path}");
     }
+    let delete = |token: &str| {
+        client.delete(format!("{}/production/units/001A002B3033510B", server.api_url)).bearer_auth(token).send().expect("delete").status().as_u16()
+    };
+    assert_eq!(delete(&station), 403, "the production role cannot delete a unit");
     // The production role opens no admin door.
     assert_eq!(get(&station, "/audit").status().as_u16(), 403);
 
@@ -2446,6 +2451,10 @@ fn test_production_records_upload_and_read() {
     assert_eq!(events[0]["record"]["error"], json!("verify failed"));
     assert_eq!(events[1]["uploaded_by"], json!("station"));
     assert_eq!(get(&admin, "/production/units/unknown").status().as_u16(), 404);
+
+    assert_eq!(delete(&admin), 204);
+    assert_eq!(delete(&admin), 404);
+    assert_eq!(get(&admin, "/production/units").json::<Value>().expect("json")["units"], json!([]));
 }
 
 /// Stripe-style webhook signature over `{t}.{payload}` with the given secret.

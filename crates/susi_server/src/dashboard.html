@@ -1595,7 +1595,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
             <button class="secondary" onclick="location.hash='#/production'">Back</button>
             <span id="productionUnitTitle" style="font-weight:600;"></span>
-            <button class="danger" style="margin-left:auto;" onclick="deleteProductionUnit()">Delete</button>
+            <button class="danger" id="productionUnitDelete" style="margin-left:auto;" onclick="deleteProductionUnit()">Delete</button>
         </div>
         <div class="card" style="padding:0;">
             <table style="width:100%;">
@@ -3363,6 +3363,7 @@ function renderNav() {
         { page: 'workspaces', label: 'Workspaces', href: '#/workspaces', show: !!authToken && !siteAdmin },
         { page: 'releases', label: 'Releases', href: '#/releases', show: !!authToken && !siteAdmin },
         { page: 'website', label: 'Website', href: '#/website', show: !!authToken && siteAdmin },
+        { page: 'production', label: 'Production', href: '#/production', show: !!authToken && userRole === 'production' },
         { page: 'licenses', label: 'Licenses', href: '#/licenses', show: !!authToken && isAdmin },
         { page: 'users', label: 'Users', href: '#/users', show: !!authToken && isAdmin },
         { page: 'tickets', label: 'Tickets', href: '#/tickets', show: !!authToken && isAdmin, group: 'admin' },
@@ -7947,6 +7948,7 @@ async function loadProduction() {
     const uid = location.hash.replace(/^#\/?/, '').split('/')[1];
     document.getElementById('productionUnitView').style.display = uid ? '' : 'none';
     document.getElementById('productionListView').style.display = uid ? 'none' : '';
+    document.getElementById('productionUnitDelete').style.display = roleIsAdmin(userRole) ? '' : 'none';
     const fail = (id, cols, e) => document.getElementById(id).innerHTML =
         '<tr><td colspan="' + cols + '" class="empty-state"><p>Failed to load: ' + escHtml(e.message) + '</p></td></tr>';
     if (uid) {
