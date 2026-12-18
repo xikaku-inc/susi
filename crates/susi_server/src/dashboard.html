@@ -1142,7 +1142,7 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
             <h2 style="font-size:16px;font-weight:600;">Products</h2>
         </div>
         <div class="card" style="margin-bottom:20px;">
-            <div style="padding:16px;display:grid;grid-template-columns:150px 1fr 1.4fr 70px 80px auto;gap:12px;align-items:end;">
+            <div style="padding:16px;display:grid;grid-template-columns:150px 1fr 1.4fr 70px 80px 80px auto;gap:12px;align-items:end;">
                 <div>
                     <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;">Slug</label>
                     <input type="text" id="newProductSlug" autocomplete="off" style="width:100%;">
@@ -1163,6 +1163,12 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                     <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;" title="Allow downloading this product's global releases without a license or login">Public DL</label>
                     <div style="flex:1;display:flex;align-items:center;">
                         <input type="checkbox" id="newProductPublic" style="width:auto;height:18px;">
+                    </div>
+                </div>
+                <div style="align-self:stretch;display:flex;flex-direction:column;">
+                    <label style="display:block;font-size:12px;color:var(--text2);margin-bottom:4px;" title="Only admins and the production role can see and download this product">Restricted</label>
+                    <div style="flex:1;display:flex;align-items:center;">
+                        <input type="checkbox" id="newProductRestricted" style="width:auto;height:18px;">
                     </div>
                 </div>
                 <button onclick="createProduct()">Add</button>
@@ -2426,6 +2432,19 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
 </div>
 
 <!-- Export Modal -->
+<div id="productionRecordModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeProductionRecord()">
+    <div class="modal" style="max-width:760px;">
+        <h2 id="productionRecordTitle"></h2>
+        <div class="modal-body">
+            <table style="width:100%;"><tbody id="productionRecordBody"></tbody></table>
+        </div>
+        <div class="form-actions">
+            <button class="secondary" onclick="closeProductionRecord()">Close</button>
+            <button class="primary" onclick="downloadProductionRecord()">Download JSON</button>
+        </div>
+    </div>
+</div>
+
 <div id="exportModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeExportModal()">
     <div class="modal">
         <h2>Export License</h2>
@@ -5998,10 +6017,10 @@ function renderProducts() {
         container.innerHTML = '<span style="color:var(--text2);">No products yet</span>';
         return;
     }
-    const GRID = 'display:grid;grid-template-columns:150px 1fr 1.4fr 70px 80px 150px;gap:12px;align-items:center;';
+    const GRID = 'display:grid;grid-template-columns:150px 1fr 1.4fr 70px 80px 80px 150px;gap:12px;align-items:center;';
     const header =
         '<div style="' + GRID + 'padding:0 0 8px;border-bottom:1px solid var(--border);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;color:var(--text2);">' +
-        '<div>Slug</div><div>Name</div><div>Description</div><div>Order</div><div>Public DL</div><div></div></div>';
+        '<div>Slug</div><div>Name</div><div>Description</div><div>Order</div><div>Public DL</div><div>Restricted</div><div></div></div>';
     const rows = products.map(p => {
         const isDefault = p.slug === DEFAULT_PRODUCT;
         const menuId = 'product-menu-' + p.slug.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -6011,7 +6030,7 @@ function renderProducts() {
             '<span class="dropdown" onclick="event.stopPropagation();" style="justify-self:end;">' +
                 '<button onclick="toggleDropdown(event,\'' + menuId + '\')">Actions &#9662;</button>' +
                 '<div id="' + menuId + '" class="dropdown-menu" style="display:none;">' +
-                    '<button onclick="saveProduct(\'' + esc(p.slug) + '\')">Save changes</button>' +
+                    '<button onclick="saveCatalogProduct(\'' + esc(p.slug) + '\')">Save changes</button>' +
                     deleteItem +
                 '</div>' +
             '</span>';
@@ -6023,6 +6042,7 @@ function renderProducts() {
             '<input type="text" id="prod-desc-' + esc(p.slug) + '" value="' + esc(p.description || '') + '">' +
             '<input type="number" id="prod-ord-' + esc(p.slug) + '" value="' + esc(p.ord || 0) + '">' +
             '<input type="checkbox" id="prod-public-' + esc(p.slug) + '"' + (p.download_public ? ' checked' : '') + ' style="width:auto;height:18px;justify-self:center;" title="Downloadable without a license or login">' +
+            '<input type="checkbox" id="prod-restricted-' + esc(p.slug) + '"' + (p.restricted ? ' checked' : '') + ' style="width:auto;height:18px;justify-self:center;" title="Only admins and the production role can see and download this product">' +
             menu +
         '</div>';
     }).join('');
@@ -6035,12 +6055,13 @@ async function createProduct() {
     const description = document.getElementById('newProductDesc').value.trim();
     const ord = parseInt(document.getElementById('newProductOrd').value, 10) || 0;
     const download_public = document.getElementById('newProductPublic').checked;
+    const restricted = document.getElementById('newProductRestricted').checked;
     if (!slug || !name) { toast('Slug and name are required', 'error'); return; }
     try {
         const resp = await fetch(API + '/products', {
             method: 'POST',
             headers: authHeaders(),
-            body: JSON.stringify({ slug, name, description, ord, download_public }),
+            body: JSON.stringify({ slug, name, description, ord, download_public, restricted }),
         });
         if (!resp.ok) {
             const data = await resp.json().catch(() => ({}));
@@ -6053,23 +6074,25 @@ async function createProduct() {
         document.getElementById('newProductDesc').value = '';
         document.getElementById('newProductOrd').value = '0';
         document.getElementById('newProductPublic').checked = false;
+        document.getElementById('newProductRestricted').checked = false;
         await loadProducts();
     } catch (e) {
         toast('Failed: ' + e.message, 'error');
     }
 }
 
-async function saveProduct(slug) {
+async function saveCatalogProduct(slug) {
     const name = document.getElementById('prod-name-' + slug).value.trim();
     const description = document.getElementById('prod-desc-' + slug).value.trim();
     const ord = parseInt(document.getElementById('prod-ord-' + slug).value, 10) || 0;
     const download_public = document.getElementById('prod-public-' + slug).checked;
+    const restricted = document.getElementById('prod-restricted-' + slug).checked;
     if (!name) { toast('Name is required', 'error'); return; }
     try {
         const resp = await fetch(API + '/products/' + encodeURIComponent(slug), {
             method: 'PUT',
             headers: authHeaders(),
-            body: JSON.stringify({ name, description, ord, download_public }),
+            body: JSON.stringify({ name, description, ord, download_public, restricted }),
         });
         if (!resp.ok) {
             const data = await resp.json().catch(() => ({}));
@@ -7832,6 +7855,57 @@ async function loadAudit(more) {
 // #/production lists units, #/production/{uid} shows one unit's history.
 const PRODUCTION_BADGE = { PASS: 'active', FAIL: 'revoked', REFUSED: 'expired' };
 let productionSearchTimer = null;
+let productionEvents = [];
+let productionRecord = null;
+
+// Flatten a record into [path, html] rows. Lists of objects (segment tables)
+// are only counted; the download carries them.
+function productionRecordRows(value, path, rows) {
+    const num = v => Number.isInteger(v) ? String(v) : String(+v.toPrecision(7));
+    const text = v => typeof v === 'number' ? num(v) : escHtml(String(v));
+    const scalars = a => a.every(v => v === null || typeof v !== 'object');
+    if (value === null || value === undefined || value === '') return rows;
+    if (Array.isArray(value)) {
+        if (!value.length) return rows;
+        const matrix = value.every(v => Array.isArray(v) && scalars(v));
+        const html = matrix ? value.map(r => r.map(text).join(', ')).join('<br>')
+            : scalars(value) ? value.map(text).join(', ')
+            : value.length + ' entries';
+        rows.push([path, html, matrix || typeof value[0] === 'number']);
+    } else if (typeof value === 'object') {
+        for (const [k, v] of Object.entries(value)) productionRecordRows(v, path ? path + '.' + k : k, rows);
+    } else {
+        rows.push([path, text(value), typeof value === 'number']);
+    }
+    return rows;
+}
+
+function openProductionRecord(index) {
+    const e = productionRecord = productionEvents[index];
+    document.getElementById('productionRecordTitle').textContent = e.step + ' - ' + formatDateTime(e.occurred_at);
+    const head = [
+        ['Result', productionBadge(e.result)], ['Station', escHtml(e.station)], ['Operator', escHtml(e.operator)],
+        ['Uploaded by', escHtml(e.uploaded_by)], ['Received', escHtml(formatDateTime(e.received_at))],
+        ['Firmware SHA-256', escHtml(e.firmware_sha256), true], ['Record', escHtml(e.record_id), true],
+    ].filter(r => r[1]);
+    document.getElementById('productionRecordBody').innerHTML = head.concat(productionRecordRows(e.record, '', [])).map(r =>
+        '<tr><td style="color:var(--text2);width:270px;vertical-align:top;word-break:break-all;">' + escHtml(r[0]) + '</td>'
+        + '<td style="word-break:break-all;' + (r[2] ? 'font-family:monospace;' : '') + '">' + r[1] + '</td></tr>'
+    ).join('');
+    document.getElementById('productionRecordModal').classList.add('visible');
+}
+
+function closeProductionRecord() {
+    document.getElementById('productionRecordModal').classList.remove('visible');
+}
+
+function downloadProductionRecord() {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(productionRecord, null, 2)], { type: 'application/json' }));
+    a.download = productionRecord.record_id + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
 
 function productionBadge(result) {
     return '<span class="badge ' + (PRODUCTION_BADGE[result] || '') + '">' + escHtml(result) + '</span>';
@@ -7857,8 +7931,9 @@ async function loadProduction() {
             const data = await resp.json();
             document.getElementById('productionUnitTitle').textContent =
                 [data.unit.serial || data.unit.uid, data.unit.model].filter(Boolean).join(' - ');
-            document.getElementById('productionEventsBody').innerHTML = data.events.map(e =>
-                '<tr>'
+            productionEvents = data.events;
+            document.getElementById('productionEventsBody').innerHTML = data.events.map((e, i) =>
+                '<tr style="cursor:pointer;" onclick="openProductionRecord(' + i + ')">'
                 + '<td style="white-space:nowrap;color:var(--text2);">' + escHtml(formatDateTime(e.occurred_at)) + '</td>'
                 + '<td>' + escHtml(e.step) + '</td>'
                 + '<td>' + productionBadge(e.result) + '</td>'

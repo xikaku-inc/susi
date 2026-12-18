@@ -90,8 +90,9 @@ fn parse_event(v: serde_json::Value) -> Result<NewProductionEvent, String> {
     })
 }
 
-/// The upload gate: the `production` role, or a full admin.
-fn require_production_upload(
+/// The gate for production uploads and restricted downloads: the `production`
+/// role, or a full admin.
+pub(crate) fn require_production(
     state: &AppState,
     principal: &Principal,
 ) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
@@ -110,7 +111,7 @@ pub(crate) async fn handle_upload_events(
     Json(req): Json<UploadRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = validate_principal(&headers, &state)?;
-    require_production_upload(&state, &principal)?;
+    require_production(&state, &principal)?;
     if req.events.is_empty() || req.events.len() > MAX_BATCH {
         return Err(error_response(StatusCode::BAD_REQUEST, "A batch holds 1-100 events"));
     }

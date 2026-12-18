@@ -9388,3 +9388,74 @@ mod hub_tunnel {
         assert_eq!(get_on(&server, &slug, "/api/v1/hubs", "").status(), 401);
     }
 }
+
+/// A restricted product (unencrypted firmware) is seen and downloaded only by
+/// admins and the `production` role - not even a license for it helps.
+#[test]
+fn test_restricted_product_download() {
+    let server = TestServer::start();
+    let admin = server.admin_token();
+    let client = server.http();
+    let post = |path: &str, body: Value| client.post(format!("{}{path}", server.api_url)).bearer_auth(&admin).json(&body).send().expect("post");
+    let put = |body: Value| client.put(format!("{}/products/lpms-firmware", server.api_url)).bearer_auth(&admin).json(&body).send().expect("put").status().as_u16();
+
+    assert_eq!(post("/products", json!({"slug": "bad", "name": "Bad", "download_public": true, "restricted": true})).status().as_u16(), 400);
+    assert_eq!(post("/products", json!({"slug": "lpms-firmware", "name": "LPMS Firmware", "restricted": true})).status().as_u16(), 200);
+
+    let boundary = "susiTESTboundary7c1e";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\n4.2.1\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"product\"\r\n\r\nlpms-firmware\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fw.bin\"\r\n\r\nPLAIN\r\n--{boundary}--\r\n"
+    );
+    let uploaded = client
+        .post(format!("{}/releases", server.api_url))
+        .bearer_auth(&admin)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .expect("upload release");
+    assert_eq!(uploaded.status().as_u16(), 200);
+
+    let license = post("/licenses", json!({"customer": "Test Corp", "product": "LPMS Firmware", "days": 30, "features": []}));
+    assert_eq!(license.status().as_u16(), 201);
+    let key = license.json::<Value>().expect("json")["license_key"].as_str().expect("key").to_string();
+
+    let login = |name: &str, role: &str| {
+        post("/auth/users", json!({"username": name, "email": format!("{name}@example.com"), "role": role, "password": "stationpass123"})).error_for_status().expect("create user");
+        let jwt = |path: &str, auth: &str, body: Value| {
+            client.post(format!("{}{path}", server.api_url)).bearer_auth(auth).json(&body).send().expect("auth").json::<Value>().expect("json")["token"].as_str().expect("token").to_string()
+        };
+        let first = jwt("/auth/login", "", json!({"username": name, "password": "stationpass123"}));
+        jwt("/auth/change-password", &first, json!({"current_password": "stationpass123", "new_password": "stationpass456"}))
+    };
+    let station = login("station", "production");
+    let customer = login("customer", "user");
+    post(&format!("/licenses/{key}/users"), json!({"username": "customer"})).error_for_status().expect("assign license");
+
+    let none = [("accept", "*/*".to_string())];
+    let licensed = [("x-license-key", key.clone())];
+    let bearer = |t: &str| [("authorization", format!("Bearer {t}"))];
+    let statuses = |who: &[(&str, String); 1]| {
+        let with = |r: reqwest::blocking::RequestBuilder| r.header(who[0].0, &who[0].1).send().expect("send");
+        let listed = with(client.get(format!("{}/products", server.api_url))).json::<Value>().expect("json");
+        let visible = listed["products"].as_array().expect("products").iter().any(|p| p["slug"] == "lpms-firmware");
+        let list = with(client.get(format!("{}/updates/releases?product=lpms-firmware", server.api_url))).status().as_u16();
+        let ticket = with(client.post(format!("{}/updates/download-ticket", server.api_url)).json(&json!({"tag": "4.2.1", "asset": "fw.bin", "product": "lpms-firmware"}))).status().as_u16();
+        let download = with(client.get(format!("{}/updates/download/4.2.1/fw.bin?product=lpms-firmware", server.api_url)));
+        (visible, list, ticket, download.status().as_u16(), download.text().expect("text") == "PLAIN")
+    };
+    assert_eq!(statuses(&none), (false, 401, 401, 401, false));
+    assert_eq!(statuses(&licensed), (false, 401, 401, 401, false));
+    assert_eq!(statuses(&bearer(&customer)), (false, 403, 403, 403, false));
+    assert_eq!(statuses(&bearer(&station)), (true, 200, 200, 200, true));
+    assert_eq!(statuses(&bearer(&admin)), (true, 200, 200, 200, true));
+
+    // An update that does not mention the flag keeps it.
+    assert_eq!(put(json!({"name": "LPMS Firmware"})), 200);
+    assert_eq!(statuses(&bearer(&customer)).3, 403);
+    assert_eq!(put(json!({"name": "LPMS Firmware", "download_public": true})), 400);
+    // The product's license applies once it is no longer restricted.
+    assert_eq!(put(json!({"name": "LPMS Firmware", "restricted": false})), 200);
+    assert_eq!(statuses(&licensed), (true, 200, 200, 200, true));
+}

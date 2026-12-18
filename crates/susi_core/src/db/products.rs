@@ -6,13 +6,13 @@ impl LicenseDb {
     // -----------------------------------------------------------------------
 
     /// All products, ordered for display.
-    /// Returns (slug, name, description, ord, download_public).
+    /// Returns (slug, name, description, ord, download_public, restricted).
     pub fn list_release_products(
         &self,
-    ) -> Result<Vec<(String, String, String, i64, bool)>, LicenseError> {
+    ) -> Result<Vec<(String, String, String, i64, bool, bool)>, LicenseError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT slug, name, description, ord, download_public FROM products ORDER BY ord, name")
+            .prepare("SELECT slug, name, description, ord, download_public, restricted FROM products ORDER BY ord, name")
             .map_err(|e| LicenseError::Other(format!("DB prepare: {}", e)))?;
         let rows = stmt
             .query_map([], |r| {
@@ -22,6 +22,7 @@ impl LicenseDb {
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             })
             .map_err(|e| LicenseError::Other(format!("DB query: {}", e)))?
@@ -68,6 +69,19 @@ impl LicenseDb {
             .map_err(|e| LicenseError::Other(format!("DB query: {}", e)))
     }
 
+    /// Whether a product is limited to admins and the `production` role.
+    pub fn get_product_restricted(&self, slug: &str) -> Result<bool, LicenseError> {
+        self.conn
+            .query_row(
+                "SELECT restricted FROM products WHERE slug = ?1",
+                params![slug],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|o| o.unwrap_or(false))
+            .map_err(|e| LicenseError::Other(format!("DB query: {}", e)))
+    }
+
     /// Insert or update a product. Slug is the immutable key.
     pub fn upsert_release_product(
         &self,
@@ -76,18 +90,20 @@ impl LicenseDb {
         description: &str,
         ord: i64,
         download_public: bool,
+        restricted: bool,
     ) -> Result<(), LicenseError> {
         let now = Utc::now().to_rfc3339();
         self.conn
             .execute(
-                "INSERT INTO products (slug, name, description, ord, created_at, download_public)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO products (slug, name, description, ord, created_at, download_public, restricted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(slug) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
                     ord = excluded.ord,
-                    download_public = excluded.download_public",
-                params![slug, name, description, ord, now, download_public],
+                    download_public = excluded.download_public,
+                    restricted = excluded.restricted",
+                params![slug, name, description, ord, now, download_public, restricted],
             )
             .map_err(|e| LicenseError::Other(format!("DB upsert product: {}", e)))?;
         Ok(())

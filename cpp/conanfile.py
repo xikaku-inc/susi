@@ -22,6 +22,11 @@ class SusiRecipe(ConanFile):
 
     exports_sources = "CMakeLists.txt", "src/*", "include/*"
 
+    def configure(self):
+        # Verify server certificates against the Windows certificate store.
+        if self.settings.os == "Windows":
+            self.options["libcurl"].with_ssl = "schannel"
+
     def requirements(self):
         self.requires("openssl/3.6.5")
         self.requires("nlohmann_json/[~3.11]")

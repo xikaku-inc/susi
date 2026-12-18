@@ -2544,6 +2544,8 @@ struct ProductRequest {
     ord: i64,
     #[serde(default)]
     download_public: bool,
+    #[serde(default)]
+    restricted: bool,
 }
 
 
@@ -2556,6 +2558,8 @@ struct UpdateProductRequest {
     ord: i64,
     #[serde(default)]
     download_public: bool,
+    /// Absent keeps the current value.
+    restricted: Option<bool>,
 }
 
 
@@ -2575,6 +2579,12 @@ fn license_covers_product(db: &LicenseDb, license_product: &str, product_slug: &
         .is_some_and(|name| lp.eq_ignore_ascii_case(name.trim()))
 }
 
+fn product_restricted(state: &AppState, product: &str) -> Result<bool, (StatusCode, Json<ErrorResponse>)> {
+    state.db.lock()
+        .get_product_restricted(product)
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
 /// Verify the caller is allowed to download `tag`. Returns the principal
 /// username if authentication used a bearer token, or `"license"` if it used a
 /// license key. Encapsulates the license/principal + workspace membership
@@ -2585,6 +2595,12 @@ fn authorize_release_download(
     product: &str,
     _tag: &str,
 ) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    if product_restricted(state, product)? {
+        let principal = validate_principal(headers, state)?;
+        production::require_production(state, &principal)?;
+        return Ok(principal.username);
+    }
+
     // A publicly-downloadable product exposes its releases with no auth -
     // the free FusionHub installer linked from xikaku.com.
     if state.db.lock().get_product_download_public(product).unwrap_or(false) {
