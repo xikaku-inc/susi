@@ -2942,6 +2942,31 @@ fn test_shop_bilingual() {
     let resp = checkout(json!({ "items": [{"sku": "lpms-b2", "qty": 1}], "currency": "jpy" }));
     assert_eq!(resp.status().as_u16(), 502, "dummy Stripe key fails only at the API call");
 
+    // A product with options is only sold with one of them chosen; a
+    // product without options takes none.
+    let resp = client
+        .put(format!("{}/shop/admin/products/strap?site=jshop", server.api_url))
+        .bearer_auth(&admin)
+        .json(&json!({ "title": "Strap", "price_cents": 5900, "options": [" 35cm ", "47cm", "", "108cm"] }))
+        .send()
+        .expect("upsert strap");
+    assert!(resp.status().is_success());
+    let strap = client
+        .get(format!("{}/shop/products/strap", server.api_url))
+        .header("Host", "jshop.example.com")
+        .send()
+        .expect("get strap")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(strap["options"], json!(["35cm", "47cm", "108cm"]));
+    for bad in [json!({"sku": "strap", "qty": 1}), json!({"sku": "strap", "qty": 1, "option": "50cm"}), json!({"sku": "lpms-b2", "qty": 1, "option": "47cm"})] {
+        let resp = checkout(json!({ "items": [bad] }));
+        assert_eq!(resp.status().as_u16(), 400);
+        assert!(resp.text().unwrap_or_default().contains("Select an option"));
+    }
+    let resp = checkout(json!({ "items": [{"sku": "strap", "qty": 2, "option": "47cm"}], "destination_country": "KR" }));
+    assert_ne!(resp.status().as_u16(), 400, "valid option passes validation");
+
     // A webhook stamped lang=ja books the order in Japanese.
     let event = json!({
         "type": "checkout.session.completed",
@@ -2951,7 +2976,12 @@ fn test_shop_bilingual() {
             "amount_total": 65450,
             "currency": "jpy",
             "metadata": { "site": "jshop", "lang": "ja" },
-            "customer_details": { "email": "b@example.com", "name": "B" },
+            "customer_details": { "email": "b@example.com", "name": "B", "phone": "+82101234567" },
+            "collected_information": { "shipping_details": { "name": "B", "address": { "line1": "1 Road", "country": "KR" } } },
+            "custom_fields": [
+                { "key": "company", "type": "text", "text": { "value": "B Corp" } },
+                { "key": "customsid", "type": "text", "text": { "value": "P123456789012" } },
+            ],
         }}
     });
     let payload = event.to_string();
@@ -2972,6 +3002,11 @@ fn test_shop_bilingual() {
         .json::<Value>()
         .unwrap();
     assert_eq!(orders["orders"][0]["lang"], json!("ja"));
+    let ship = &orders["orders"][0]["ship_to"];
+    assert_eq!(ship["company"], json!("B Corp"));
+    assert_eq!(ship["phone"], json!("+82101234567"));
+    assert_eq!(ship["customs_id"], json!("P123456789012"));
+    assert_eq!(ship["address"]["country"], json!("KR"));
 
     // Inquiry-only mode withholds yen prices everywhere public and refuses
     // JPY checkout, while the admin catalog and USD checkout are untouched.

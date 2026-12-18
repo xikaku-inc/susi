@@ -88,8 +88,19 @@ pub fn generate(
         .unwrap_or_else(Utc::now);
     let date_str = date.format("%B %-d, %Y").to_string();
 
-    let bill_to = address_block(obj.get("customer_details"), true);
-    let ship_to = address_block(crate::shop::shipping_details(&obj), false);
+    let mut bill_to = address_block(obj.get("customer_details"), true);
+    let mut ship_to = address_block(crate::shop::shipping_details(&obj), false);
+    let company = crate::shop::order_company(&obj);
+    if !company.is_empty() {
+        bill_to.insert(0, company.to_string());
+        if !ship_to.is_empty() { ship_to.insert(0, company.to_string()); }
+    }
+    if !ship_to.is_empty() {
+        let email = obj.pointer("/customer_details/email").and_then(|v| v.as_str()).unwrap_or("");
+        let customs = crate::shop::order_customs_id(&obj);
+        ship_to.extend([crate::shop::order_phone(&obj), email].into_iter().filter(|s| !s.is_empty()).map(String::from));
+        if !customs.is_empty() { ship_to.push(format!("Customs ID: {}", customs)); }
+    }
 
     let (doc, page1, layer1) = PdfDocument::new(
         format!("Invoice {}", invoice_number),

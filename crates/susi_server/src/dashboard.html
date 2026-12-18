@@ -2293,6 +2293,10 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
                 <div><label>Price (JPY)</label><input type="number" id="productPriceJpy" min="0" value="0"></div>
             </div>
             <div class="form-row">
+                <label>Options (comma-separated)</label>
+                <input type="text" id="productOptions">
+            </div>
+            <div class="form-row">
                 <label>Title (ja)</label>
                 <input type="text" id="productTitleJa">
             </div>
@@ -7614,6 +7618,7 @@ function showProductModal(sku) {
         document.getElementById('productCurrency').value = p.currency;
         document.getElementById('productPriceJpy').value = p.price_jpy || 0;
         document.getElementById('productTitleJa').value = p.title_ja || '';
+        document.getElementById('productOptions').value = (p.options || []).join(', ');
         document.getElementById('productDescJa').value = p.description_md_ja || '';
         populateProductImageOptions(p.image_asset || '');
         document.getElementById('productTaxCode').value = p.tax_code;
@@ -7628,6 +7633,7 @@ function showProductModal(sku) {
         document.getElementById('productCurrency').value = 'usd';
         document.getElementById('productPriceJpy').value = 0;
         document.getElementById('productTitleJa').value = '';
+        document.getElementById('productOptions').value = '';
         document.getElementById('productDescJa').value = '';
         populateProductImageOptions('');
         document.getElementById('productTaxCode').value = 'txcd_99999999';
@@ -7656,6 +7662,7 @@ async function saveProduct() {
         title_ja: document.getElementById('productTitleJa').value.trim(),
         description_md_ja: document.getElementById('productDescJa').value,
         price_jpy: parseInt(document.getElementById('productPriceJpy').value, 10) || 0,
+        options: document.getElementById('productOptions').value.split(',').map(s => s.trim()).filter(Boolean),
     };
     try {
         const resp = await fetch(API + '/shop/admin/products/' + encodeURIComponent(sku) + wsQ(), {
@@ -8842,10 +8849,13 @@ function openOrderModal(id) {
     const ship = o.ship_to || {};
     const addr = ship.address || {};
     const addrLines = [
+        ship.company,
         ship.name || o.customer_name,
         addr.line1, addr.line2,
         [addr.city, addr.state, addr.postal_code].filter(Boolean).join(', '),
         addr.country,
+        ship.phone,
+        ship.customs_id && 'Customs ID: ' + ship.customs_id,
     ].filter(Boolean).map(l => escHtml(l)).join('<br>');
 
     let itemsHtml = '<div style="color:var(--text2);font-size:12px;">No item data.</div>';

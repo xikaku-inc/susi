@@ -2308,7 +2308,7 @@ pub(crate) fn product_jsonld_block(
     lang: &str,
     row: &susi_core::db::ShopProductRow,
 ) -> Option<String> {
-    let (sku, title_en, desc_md_en, price_cents, currency, image_asset, _tax, _active, _ord, _upd, title_ja, desc_md_ja, price_jpy) = row;
+    let (sku, title_en, desc_md_en, price_cents, currency, image_asset, _tax, _active, _ord, _upd, title_ja, desc_md_ja, price_jpy, _opts) = row;
     let ja = lang == "ja";
     let title = if ja && !title_ja.trim().is_empty() { title_ja } else { title_en };
     let desc_md = if ja && !desc_md_ja.trim().is_empty() { desc_md_ja } else { desc_md_en };

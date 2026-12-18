@@ -1,7 +1,7 @@
 use super::*;
 
 /// (sku, title, description_md, price_cents, currency, image_asset, tax_code,
-///  active, ord, updated_at, title_ja, description_md_ja, price_jpy)
+///  active, ord, updated_at, title_ja, description_md_ja, price_jpy, options)
 pub type ShopProductRow = (
     String,
     String,
@@ -16,9 +16,10 @@ pub type ShopProductRow = (
     String,
     String,
     i64,
+    Vec<String>,
 );
 
-const PRODUCT_COLS: &str = "sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy";
+const PRODUCT_COLS: &str = "sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy, options";
 
 fn product_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShopProductRow> {
     Ok((
@@ -35,6 +36,7 @@ fn product_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShopProductRow> {
         r.get::<_, String>(10)?,
         r.get::<_, String>(11)?,
         r.get::<_, i64>(12)?,
+        serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
     ))
 }
 
@@ -133,12 +135,13 @@ impl LicenseDb {
         title_ja: &str,
         description_md_ja: &str,
         price_jpy: i64,
+        options: &[String],
     ) -> Result<(), LicenseError> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO shop_products
-               (site, sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy)
-             VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13, ?14)
+               (site, sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy, options)
+             VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12, ?13, ?14, ?15)
              ON CONFLICT(site, sku) DO UPDATE SET
                title = excluded.title,
                description_md = excluded.description_md,
@@ -151,11 +154,13 @@ impl LicenseDb {
                updated_at = excluded.updated_at,
                title_ja = excluded.title_ja,
                description_md_ja = excluded.description_md_ja,
-               price_jpy = excluded.price_jpy",
+               price_jpy = excluded.price_jpy,
+               options = excluded.options",
             params![
                 sku, title, description_md, price_cents, currency,
                 image_asset, tax_code, active as i64, ord, now, site,
                 title_ja, description_md_ja, price_jpy,
+                serde_json::to_string(options).unwrap_or_else(|_| "[]".into()),
             ],
         )
         .map_err(|e| LicenseError::Other(format!("DB upsert product: {}", e)))?;

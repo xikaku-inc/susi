@@ -771,13 +771,14 @@ div.grid.cols-6 { --cols: 6; }
 .shop-card-title { font-weight: 600; font-size: 13.5px; line-height: 1.35; }
 .shop-card-price { color: var(--text2); font-size: 13px; }
 .shop-card-actions { margin-top: auto; padding-top: 8px; }
-.shop-card-actions button { width: 100%; }
+.shop-card-actions .btn { width: 100%; box-sizing: border-box; text-align: center; }
 
 .shop-detail { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; margin-top: 8px; }
 @media (max-width: 800px) { .shop-detail { grid-template-columns: 1fr; } }
 .shop-detail-img { background: var(--bg3); border-radius: 8px; aspect-ratio: 4/3; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--text2); }
 .shop-detail-img img { width: 100%; height: 100%; object-fit: cover; }
 .shop-detail-buy { display: flex; align-items: center; gap: 10px; margin-top: 18px; }
+.shop-detail-buy select { padding: 6px 8px; background: var(--bg2); color: var(--text1); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; }
 .shop-detail-buy input { width: 70px; text-align: center; padding: 6px 8px; background: var(--bg2); color: var(--text1); border: 1px solid var(--border); border-radius: var(--radius); font: inherit; }
 
 /* Cart button + badge in header */
@@ -1037,7 +1038,7 @@ const L10N = {
         'Tax + shipping calculated at checkout.': '税金と送料はチェックアウト時に計算されます。',
         'Checkout': 'レジに進む', 'Redirecting…': 'リダイレクト中…',
         'Your cart is empty.': 'カートは空です。',
-        'Added to cart': 'カートに追加しました', 'Add to cart': 'カートに追加',
+        'Added to cart': 'カートに追加しました', 'Add to cart': 'カートに追加', 'Select options': 'オプションを選択',
         'remove': '削除', 'no image': '画像なし', 'Coming soon.': '近日公開。',
         'Back to shop': 'ショップに戻る', 'Product not found': '製品が見つかりません',
         'Continue shopping': '買い物を続ける', 'Home': 'ホーム',
@@ -3185,22 +3186,24 @@ function getCart() {
     try { return JSON.parse(localStorage.getItem('susi_cart') || '[]'); } catch (e) { return []; }
 }
 function setCart(c) { localStorage.setItem('susi_cart', JSON.stringify(c)); renderCartBadge(); renderCart(); }
-function addToCart(sku, qty) {
+function addToCart(sku, qty, option) {
     qty = Math.max(1, parseInt(qty, 10) || 1);
+    option = option || '';
     const cart = getCart();
-    const row = cart.find(r => r.sku === sku);
-    if (row) row.qty += qty; else cart.push({ sku, qty });
+    const row = cart.find(r => r.sku === sku && (r.option || '') === option);
+    if (row) row.qty += qty; else cart.push({ sku, qty, option });
     setCart(cart);
     toast(t('Added to cart'), 'success');
 }
-function setCartQty(sku, qty) {
+// Cart lines are addressed by index: one SKU can appear once per option.
+function setCartQty(i, qty) {
     qty = parseInt(qty, 10);
-    let cart = getCart();
-    if (!isFinite(qty) || qty <= 0) cart = cart.filter(r => r.sku !== sku);
-    else cart = cart.map(r => r.sku === sku ? { ...r, qty } : r);
+    const cart = getCart();
+    if (!isFinite(qty) || qty <= 0) cart.splice(i, 1);
+    else if (cart[i]) cart[i].qty = qty;
     setCart(cart);
 }
-function removeFromCart(sku) { setCart(getCart().filter(r => r.sku !== sku)); }
+function removeFromCart(i) { const cart = getCart(); cart.splice(i, 1); setCart(cart); }
 
 function renderCartBadge() {
     const total = getCart().reduce((s, r) => s + r.qty, 0);
@@ -3235,10 +3238,10 @@ function renderCart() {
     btn.disabled = false;
     let subtotal = 0;
     const currency = cartCurrencyFor(cart);
-    const html = cart.map(r => {
+    const html = cart.map((r, i) => {
         const p = shopProductBySku.get(r.sku);
         if (!p) {
-            return '<div class="cart-item"><div></div><div>Unknown SKU: ' + escHtml(r.sku) + ' <a href="#" onclick="removeFromCart(\'' + escHtml(r.sku) + '\');return false;">' + escHtml(t('remove')) + '</a></div><div></div></div>';
+            return '<div class="cart-item"><div></div><div>Unknown SKU: ' + escHtml(r.sku) + ' <a href="#" onclick="removeFromCart(' + i + ');return false;">' + escHtml(t('remove')) + '</a></div><div></div></div>';
         }
         const amount = currency === 'jpy' ? p.price_jpy : p.price_cents;
         subtotal += amount * r.qty;
@@ -3246,10 +3249,10 @@ function renderCart() {
         return '<div class="cart-item">'
             + '<div class="cart-item-img">' + img + '</div>'
             + '<div>'
-            +   '<div class="cart-item-title">' + escHtml(shopTitle(p)) + '</div>'
+            +   '<div class="cart-item-title">' + escHtml(shopTitle(p) + (r.option ? ' - ' + r.option : '')) + '</div>'
             +   '<div class="cart-item-meta">'
-            +     '<input type="number" min="1" value="' + r.qty + '" onchange="setCartQty(\'' + escHtml(r.sku) + '\', this.value)">'
-            +     '<button class="btn danger" onclick="removeFromCart(\'' + escHtml(r.sku) + '\')" style="padding:3px 8px;font-size:12px;">' + escHtml(t('remove')) + '</button>'
+            +     '<input type="number" min="1" value="' + r.qty + '" onchange="setCartQty(' + i + ', this.value)">'
+            +     '<button class="btn danger" onclick="removeFromCart(' + i + ')" style="padding:3px 8px;font-size:12px;">' + escHtml(t('remove')) + '</button>'
             +   '</div>'
             + '</div>'
             + '<div class="cart-item-price">' + escHtml(shopFmtMoney(amount * r.qty, currency)) + '</div>'
@@ -3371,7 +3374,9 @@ function renderShopGrid() {
             +   '<div class="shop-card-title">' + escHtml(shopTitle(p)) + '</div>'
             +   '<div class="shop-card-price">' + escHtml(shopPriceLabel(p)) + '</div>'
             +   (SHOP_INQUIRY ? '' : '<div class="shop-card-actions">'
-            +     '<button class="btn primary" onclick="event.stopPropagation();event.preventDefault();addToCart(\'' + escHtml(p.sku) + '\', 1)">' + escHtml(t('Add to cart')) + '</button>'
+            +     ((p.options || []).length
+                    ? '<span class="btn primary">' + escHtml(t('Select options')) + '</span>'
+                    : '<button class="btn primary" onclick="event.stopPropagation();event.preventDefault();addToCart(\'' + escHtml(p.sku) + '\', 1)">' + escHtml(t('Add to cart')) + '</button>')
             +   '</div>')
             + '</div>'
             + '</a>';
@@ -3413,8 +3418,11 @@ function renderShopDetail(sku) {
         +     '<div class="shop-detail-buy">'
         +     (SHOP_INQUIRY
                 ? '<a class="btn primary" href="' + escHtml(contactHref()) + '">' + escHtml(t('Contact us')) + '</a>'
-                : '<input id="detailQty" type="number" min="1" value="1">'
-        +       '<button class="btn primary" onclick="addToCart(\'' + escHtml(p.sku) + '\', document.getElementById(\'detailQty\').value)">' + escHtml(t('Add to cart')) + '</button>')
+                : ((p.options || []).length
+                    ? '<select id="detailOption" aria-label="' + escHtml(t('Select options')) + '">' + p.options.map(o => '<option>' + escHtml(o) + '</option>').join('') + '</select>'
+                    : '')
+        +       '<input id="detailQty" type="number" min="1" value="1">'
+        +       '<button class="btn primary" onclick="addToCart(\'' + escHtml(p.sku) + '\', document.getElementById(\'detailQty\').value, (document.getElementById(\'detailOption\') || {}).value)">' + escHtml(t('Add to cart')) + '</button>')
         +     '</div>'
         +     northAmericaNotice('24px 0 0')
         +     japanNotice('24px 0 0')

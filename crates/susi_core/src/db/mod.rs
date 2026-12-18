@@ -766,6 +766,7 @@ impl LicenseDb {
                 title_ja           TEXT NOT NULL DEFAULT '',
                 description_md_ja  TEXT NOT NULL DEFAULT '',
                 price_jpy          INTEGER NOT NULL DEFAULT 0,
+                options            TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(site, sku)
             );
             CREATE INDEX IF NOT EXISTS idx_shop_products_active_ord
@@ -1538,6 +1539,10 @@ impl LicenseDb {
         );
         let _ = self.conn.execute_batch(
             "ALTER TABLE shop_products ADD COLUMN price_jpy INTEGER NOT NULL DEFAULT 0;",
+        );
+        // Buyer-selectable variants of one product (JSON array of labels).
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE shop_products ADD COLUMN options TEXT NOT NULL DEFAULT '[]';",
         );
         // The storefront language the order was placed in ('' = default);
         // order emails follow it.
@@ -4200,7 +4205,7 @@ mod tests {
         db.upsert_website_asset("xikaku", "sensor.png", 123).unwrap();
         db.upsert_website_page("xikaku", "", "intro", "Intro", "![img](sensor.png)", None, 0, "", "page", "", "", "", "", "", "", None)
             .unwrap();
-        db.upsert_product("xikaku", "lpms-b2", "LPMS-B2", "", 34900, "usd", Some("sensor.png"), "txcd", true, 0, "", "", 0)
+        db.upsert_product("xikaku", "lpms-b2", "LPMS-B2", "", 34900, "usd", Some("sensor.png"), "txcd", true, 0, "", "", 0, &[])
             .unwrap();
 
         let rows = db.list_website_assets_with_usage("xikaku").unwrap();
@@ -4426,9 +4431,11 @@ mod tests {
         let db = LicenseDb::open(&p).unwrap();
         assert_eq!(db.get_product("xikaku", "lpms-b2").unwrap().unwrap().1, "LPMS-B2");
         assert!(db.get_product("lpr", "lpms-b2").unwrap().is_none());
-        db.upsert_product("lpr", "lpms-b2", "LPMS-B2 (LP)", "", 39900, "usd", None, "txcd", true, 0, "LPMS-B2（LP）", "", 58000)
+        db.upsert_product("lpr", "lpms-b2", "LPMS-B2 (LP)", "", 39900, "usd", None, "txcd", true, 0, "LPMS-B2（LP）", "", 58000, &["35cm".to_string(), "47cm".to_string()])
             .unwrap();
         assert_eq!(db.get_product("lpr", "lpms-b2").unwrap().unwrap().12, 58000);
+        assert_eq!(db.get_product("lpr", "lpms-b2").unwrap().unwrap().13, ["35cm", "47cm"]);
+        assert!(db.get_product("xikaku", "lpms-b2").unwrap().unwrap().13.is_empty());
         assert_eq!(db.list_products("xikaku", false).unwrap().len(), 1);
         assert_eq!(db.list_products("lpr", false).unwrap().len(), 1);
         assert_eq!(db.list_shipping_rates("xikaku", false).unwrap().len(), 1);

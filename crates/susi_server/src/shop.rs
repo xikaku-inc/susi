@@ -177,7 +177,7 @@ fn shop_configured(state: &AppState, site: &SiteConfig) -> Result<(), (StatusCod
 }
 
 fn product_to_json(row: susi_core::db::ShopProductRow) -> Value {
-    let (sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy) = row;
+    let (sku, title, description_md, price_cents, currency, image_asset, tax_code, active, ord, updated_at, title_ja, description_md_ja, price_jpy, options) = row;
     json!({
         "sku": sku,
         "title": title,
@@ -193,6 +193,7 @@ fn product_to_json(row: susi_core::db::ShopProductRow) -> Value {
         "title_ja": title_ja,
         "description_md_ja": description_md_ja,
         "price_jpy": price_jpy,
+        "options": options,
     })
 }
 
@@ -297,6 +298,8 @@ pub async fn handle_admin_list_countries(
 pub struct CheckoutItem {
     pub sku: String,
     pub qty: i64,
+    #[serde(default)]
+    pub option: String,
 }
 
 #[derive(Deserialize)]
@@ -344,6 +347,55 @@ fn allowed_countries_for_checkout(
         for c in enabled { set.insert(c.clone()); }
     }
     set.into_iter().collect()
+}
+
+/// A product without options takes no option; one with options needs one of them.
+fn option_valid(options: &[String], chosen: &str) -> bool {
+    if options.is_empty() { chosen.is_empty() } else { options.iter().any(|o| o == chosen) }
+}
+
+/// Line-item name: the chosen option rides in the title so it reaches the
+/// invoice, the emails and the order record.
+fn line_title(title: &str, option: &str) -> String {
+    if option.is_empty() { title.to_string() } else { format!("{} - {}", title, option) }
+}
+
+const FIELD_COMPANY: &str = "company";
+const FIELD_CUSTOMS_ID: &str = "customsid";
+
+const EU_COUNTRIES: &[&str] = &[
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
+    "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+];
+
+/// Checkout label of the importer ID that customs clearance at `country`
+/// requires, if any. Stripe caps custom labels at 50 characters.
+fn customs_id_label(country: &str, ja: bool) -> Option<&'static str> {
+    if country == "KR" {
+        Some(if ja { "通関用ID（個人通関固有符号または事業者登録番号）" } else { "Customs ID (PCCC or business registration no.)" })
+    } else if EU_COUNTRIES.contains(&country) {
+        Some(if ja { "EORI番号" } else { "EORI number" })
+    } else {
+        None
+    }
+}
+
+/// Value the customer typed into a Checkout custom field ('' when absent).
+pub(crate) fn custom_field<'a>(obj: &'a Value, key: &str) -> &'a str {
+    obj.get("custom_fields")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|f| f.get("key").and_then(|k| k.as_str()) == Some(key))
+        .and_then(|f| f.pointer("/text/value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+pub(crate) fn order_company(obj: &Value) -> &str { custom_field(obj, FIELD_COMPANY) }
+pub(crate) fn order_customs_id(obj: &Value) -> &str { custom_field(obj, FIELD_CUSTOMS_ID) }
+pub(crate) fn order_phone(obj: &Value) -> &str {
+    obj.pointer("/customer_details/phone").and_then(|v| v.as_str()).unwrap_or("")
 }
 
 /// Destinations the shop serves before the admin has ever saved the setting.
@@ -473,9 +525,12 @@ pub async fn handle_create_checkout_session(
         let row = products
             .get(&item.sku)
             .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, &format!("Unknown SKU: {}", item.sku)))?;
-        let (sku, title, _desc, price_cents, currency, _img, tax_code, active, _ord, _upd, _tja, _dja, price_jpy) = row;
+        let (sku, title, _desc, price_cents, currency, _img, tax_code, active, _ord, _upd, _tja, _dja, price_jpy, options) = row;
         if !*active {
             return Err(error_response(StatusCode::BAD_REQUEST, &format!("Product is unavailable: {}", sku)));
+        }
+        if !option_valid(options, &item.option) {
+            return Err(error_response(StatusCode::BAD_REQUEST, &format!("Select an option for {}", title)));
         }
         let (amount, cur) = if want_jpy {
             if *price_jpy <= 0 {
@@ -498,7 +553,7 @@ pub async fn handle_create_checkout_session(
                 &format!("Mixed currencies in cart: {} vs {}", c, cur),
             )),
         }
-        resolved.push((sku.clone(), title.clone(), amount, cur, tax_code.clone(), item.qty));
+        resolved.push((sku.clone(), line_title(title, &item.option), amount, cur, tax_code.clone(), item.qty));
     }
     let cart_currency = cart_currency.unwrap_or_else(|| "usd".to_string());
 
@@ -603,8 +658,26 @@ pub async fn handle_create_checkout_session(
     // Every rate could name only countries that were since disabled; fall back
     // so Stripe never sees an empty allowed_countries array.
     let allowed = if allowed.is_empty() { enabled.clone() } else { allowed };
+    // A destination picked in the cart is binding: the shipping rates and the
+    // customs ID requirement were both chosen for it.
+    let dest = req.destination_country.to_uppercase();
+    let allowed = if dest.is_empty() { allowed } else { vec![dest.clone()] };
     for (i, c) in allowed.iter().enumerate() {
         push_form(&mut form, &["shipping_address_collection", "allowed_countries", &i.to_string()], c.clone());
+    }
+
+    let ja = lang == "ja";
+    let mut fields = vec![(FIELD_COMPANY, if ja { "会社名" } else { "Company name" }, true)];
+    if let Some(label) = customs_id_label(&dest, ja) {
+        fields.push((FIELD_CUSTOMS_ID, label, false));
+    }
+    for (i, (key, label, optional)) in fields.into_iter().enumerate() {
+        let idx = i.to_string();
+        push_form(&mut form, &["custom_fields", &idx, "key"], key);
+        push_form(&mut form, &["custom_fields", &idx, "type"], "text");
+        push_form(&mut form, &["custom_fields", &idx, "label", "type"], "custom");
+        push_form(&mut form, &["custom_fields", &idx, "label", "custom"], label);
+        push_form(&mut form, &["custom_fields", &idx, "optional"], optional.to_string());
     }
 
     // Call Stripe.
@@ -1329,10 +1402,15 @@ async fn persist_order_from_event(
 
     // shipping_details is preferred (delivery address). Fall back to the
     // billing address from customer_details when shipping wasn't collected.
-    let ship_to = shipping_details(obj)
+    let mut ship_to = shipping_details(obj)
         .or_else(|| obj.get("customer_details"))
         .cloned()
         .unwrap_or(Value::Null);
+    if let Some(m) = ship_to.as_object_mut() {
+        for (k, v) in [("company", order_company(obj)), ("phone", order_phone(obj)), ("customs_id", order_customs_id(obj))] {
+            if !v.is_empty() { m.insert(k.into(), v.into()); }
+        }
+    }
     let ship_to_json = serde_json::to_string(&ship_to).unwrap_or_else(|_| "{}".into());
 
     let line_items = fetch_line_items(state, &stripe_secret_for(state, site), session_id).await;
@@ -1356,8 +1434,6 @@ fn format_order_summary(event: &Value, line_items: &[Value], order_id: Option<i6
     let session_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
     let email = obj.pointer("/customer_details/email").and_then(|v| v.as_str()).unwrap_or("");
     let name = obj.pointer("/customer_details/name").and_then(|v| v.as_str()).unwrap_or("");
-    let phone = obj.pointer("/customer_details/phone").and_then(|v| v.as_str()).unwrap_or("");
-
     let amount_total = obj.get("amount_total").and_then(|v| v.as_i64()).unwrap_or(0);
     let amount_subtotal = obj.get("amount_subtotal").and_then(|v| v.as_i64()).unwrap_or(0);
     let currency = obj.get("currency").and_then(|v| v.as_str()).unwrap_or("");
@@ -1376,8 +1452,10 @@ fn format_order_summary(event: &Value, line_items: &[Value], order_id: Option<i6
         if !name.is_empty() { name } else { "(no name)" },
         email,
     ));
-    if !phone.is_empty() {
-        out.push_str(&format!("Phone:     {}\n", phone));
+    for (label, v) in [("Company:", order_company(&obj)), ("Phone:", order_phone(&obj)), ("Customs ID:", order_customs_id(&obj))] {
+        if !v.is_empty() {
+            out.push_str(&format!("{:<12}{}\n", label, v));
+        }
     }
 
     // Always render ship-to and bill-to as separate sections so the operator
@@ -1518,6 +1596,8 @@ pub struct UpsertProductRequest {
     /// Whole yen; 0 = not offered in JPY (the ja storefront falls back to USD).
     #[serde(default)]
     pub price_jpy: i64,
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 fn default_currency() -> String { "usd".into() }
@@ -1551,6 +1631,10 @@ pub async fn handle_upsert_product(
     if req.price_cents < 0 {
         return Err(error_response(StatusCode::BAD_REQUEST, "Price cannot be negative"));
     }
+    let options: Vec<String> = req.options.iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+    if options.len() > 50 || options.iter().any(|o| o.chars().count() > 64) {
+        return Err(error_response(StatusCode::BAD_REQUEST, "Invalid options (<=50 entries, <=64 chars each)"));
+    }
     {
         let db = state.db.lock();
         if let Some(asset) = req.image_asset.as_deref() {
@@ -1575,6 +1659,7 @@ pub async fn handle_upsert_product(
             &req.title_ja,
             &req.description_md_ja,
             req.price_jpy.max(0),
+            &options,
         )
         .map_err(db_err)?;
     }
@@ -2372,7 +2457,7 @@ pub fn shop_feed_response(
     xml.push_str(&format!("<title>{} Shop</title>\n", esc(site.name)));
     xml.push_str(&format!("<link>{}{}/shop</link>\n", esc(site.public_base), lang_seg));
     xml.push_str(&format!("<description>{}</description>\n", esc(site.tagline)));
-    for (sku, title_en, desc_md_en, price_cents, currency, image_asset, _tax, _active, _ord, _upd, title_ja, desc_md_ja, price_jpy) in &rows {
+    for (sku, title_en, desc_md_en, price_cents, currency, image_asset, _tax, _active, _ord, _upd, title_ja, desc_md_ja, price_jpy, _opts) in &rows {
         let title = if ja && !title_ja.trim().is_empty() { title_ja } else { title_en };
         if title_en.to_ascii_lowercase().contains("pre-order")
             || title.to_ascii_lowercase().contains("pre-order")
@@ -2544,6 +2629,38 @@ mod tests {
         assert!(rate_applies(&["*".into()], "US"));
         assert!(rate_applies(&["US".into(), "CA".into()], "us"));
         assert!(!rate_applies(&["US".into()], "GB"));
+    }
+
+    #[test]
+    fn options_and_customs_fields() {
+        let opts = vec!["35cm".to_string(), "47cm".to_string()];
+        assert!(option_valid(&opts, "47cm"));
+        assert!(!option_valid(&opts, ""));
+        assert!(!option_valid(&opts, "50cm"));
+        assert!(option_valid(&[], ""));
+        assert!(!option_valid(&[], "47cm"));
+        assert_eq!(line_title("Strap", "47cm"), "Strap - 47cm");
+        assert_eq!(line_title("Strap", ""), "Strap");
+
+        assert_eq!(customs_id_label("DE", false), Some("EORI number"));
+        assert!(customs_id_label("KR", false).unwrap().contains("PCCC"));
+        for c in ["US", "JP", "GB", "CH", ""] {
+            assert_eq!(customs_id_label(c, false), None, "{}", c);
+        }
+        assert_eq!(EU_COUNTRIES.len(), 27);
+        for ja in [false, true] {
+            for c in ["KR", "FR"] {
+                assert!(customs_id_label(c, ja).unwrap().chars().count() <= 50);
+            }
+        }
+
+        let obj = json!({ "custom_fields": [
+            { "key": "company", "text": { "value": "Acme" } },
+            { "key": "customsid", "text": { "value": null } },
+        ]});
+        assert_eq!(order_company(&obj), "Acme");
+        assert_eq!(order_customs_id(&obj), "");
+        assert_eq!(order_company(&json!({})), "");
     }
 
     #[test]
