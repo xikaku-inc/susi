@@ -4041,7 +4041,7 @@ pub async fn handle_admin_update_site(
     Json(mut def): Json<sites::SiteDef>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let p = validate_principal(&headers, &state)?;
-    require_owner(&state, &p)?;
+    require_admin_full(&state, &p)?;
     if sites::site_by_id(&id).is_none() {
         return Err(error_response(StatusCode::NOT_FOUND, "Unknown site"));
     }

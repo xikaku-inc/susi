@@ -8486,6 +8486,21 @@ fn test_owner_privileges_are_closed_to_admins() {
         .expect("create issue as admin");
     assert_eq!(resp.status().as_u16(), 403);
 
+    // An admin edits an existing site's identity but cannot create a site.
+    let sites: Value = client.get(format!("{}/sites", server.api_url)).bearer_auth(&admin_tok)
+        .send().expect("list sites").json().expect("sites json");
+    let mut def = sites["sites"].as_array().unwrap().iter().find(|s| s["id"] == "lpr").expect("lpr")["def"].clone();
+    def["tagline"] = json!("Edited by an admin");
+    let resp = client.put(format!("{}/sites/lpr", server.api_url)).bearer_auth(&admin_tok)
+        .json(&def).send().expect("update site as admin");
+    assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap_or_default());
+    let mut new_site = def.clone();
+    new_site["id"] = json!("smuggled");
+    new_site["hosts"] = json!(["smuggled.example"]);
+    let resp = client.post(format!("{}/sites", server.api_url)).bearer_auth(&admin_tok)
+        .json(&new_site).send().expect("create site as admin");
+    assert_eq!(resp.status().as_u16(), 403, "creating a site must stay owner-only");
+
     // Subscription management is part of the newsletter, so it is closed too.
     let resp = client
         .post(format!("{}/auth/newsletter-bulk", server.api_url))

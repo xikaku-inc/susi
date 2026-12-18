@@ -2,7 +2,7 @@
 //!
 //! Sites live in the `sites` DB table (one JSON `SiteDef` per site), seeded
 //! from the built-in definitions on first startup and editable through the
-//! owner API. The runtime registry hands out leaked `&'static SiteConfig`s so
+//! admin API (creating a site stays owner-only). The runtime registry hands out leaked `&'static SiteConfig`s so
 //! request handlers keep their zero-cost borrows; a site edit rebuilds and
 //! swaps the list (the few stale leaked bytes per edit are the price of
 //! editable sites). Which site a request belongs to is resolved from the Host

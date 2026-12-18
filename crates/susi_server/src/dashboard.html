@@ -7378,9 +7378,9 @@ async function loadSiteSettings() {
     if (!roleCanEditSites(userRole)) return;
     const identityCard = document.getElementById('siteIdentityCard');
     if (identityCard) {
-        const owner = roleIsOwner(userRole);
-        identityCard.style.display = owner ? '' : 'none';
-        if (owner) populateSiteIdentity();
+        const admin = roleIsAdmin(userRole);
+        identityCard.style.display = admin ? '' : 'none';
+        if (admin) populateSiteIdentity();
     }
     try {
         const resp = await fetch(API + '/site/admin/settings' + wsQ(), { headers: authHeaders() });
@@ -9103,6 +9103,7 @@ function fillSiteIdentity(id, def) {
 
 async function populateSiteIdentity() {
     if (siteCreateMode) return;
+    document.getElementById('btnNewSite').style.display = roleIsOwner(userRole) ? '' : 'none';
     try {
         const resp = await fetch(API + '/sites', { headers: authHeaders() });
         if (!resp.ok) return;
@@ -9126,7 +9127,7 @@ function exitSiteCreateMode() {
     siteCreateMode = false;
     document.getElementById('siteFieldId').disabled = true;
     document.getElementById('btnCancelSiteCreate').style.display = 'none';
-    document.getElementById('btnNewSite').style.display = '';
+    document.getElementById('btnNewSite').style.display = roleIsOwner(userRole) ? '' : 'none';
     populateSiteIdentity();
 }
 
