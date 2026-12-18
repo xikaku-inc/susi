@@ -3829,7 +3829,7 @@ async fn main() -> Result<()> {
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         )
         .route("/api/v1/production/units", get(production::handle_list_units))
-        .route("/api/v1/production/units/{uid}", get(production::handle_get_unit))
+        .route("/api/v1/production/units/{uid}", get(production::handle_get_unit).delete(production::handle_delete_unit))
         // Default-deny auth gate for the API surface (ASVS V4.1 single
         // enforcement point): every /api request needs a valid principal
         // unless the (method, path) is on the explicit public allow-list.

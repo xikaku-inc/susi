@@ -1589,12 +1589,13 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
 <div id="page-production" class="dash-page">
     <div style="margin-top:32px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
         <h2 style="font-size:16px;font-weight:600;">Production</h2>
-        <input type="search" id="productionSearch" aria-label="Serial" autocomplete="off" oninput="onProductionSearch()" style="max-width:260px;">
+        <input type="search" id="productionSearch" placeholder="Search serials..." autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" oninput="onProductionSearch()" style="max-width:260px;">
     </div>
     <div id="productionUnitView" style="display:none;margin-bottom:20px;">
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
             <button class="secondary" onclick="location.hash='#/production'">Back</button>
             <span id="productionUnitTitle" style="font-weight:600;"></span>
+            <button class="danger" style="margin-left:auto;" onclick="deleteProductionUnit()">Delete</button>
         </div>
         <div class="card" style="padding:0;">
             <table style="width:100%;">
@@ -7916,6 +7917,23 @@ function downloadProductionRecord() {
 
 function productionBadge(result) {
     return '<span class="badge ' + (PRODUCTION_BADGE[result] || '') + '">' + escHtml(result) + '</span>';
+}
+
+async function deleteProductionUnit() {
+    const uid = decodeURIComponent(location.hash.replace(/^#\/?/, '').split('/')[1] || '');
+    const name = document.getElementById('productionUnitTitle').textContent || uid;
+    if (!uid || !confirm('Permanently delete ' + name + ' and its production records? This cannot be undone.')) return;
+    try {
+        const resp = await fetch(API + '/production/units/' + encodeURIComponent(uid), { method: 'DELETE', headers: authHeaders() });
+        if (!resp.ok) {
+            toast('Error: ' + ((await resp.json().catch(() => ({}))).error || 'HTTP ' + resp.status), 'error');
+            return;
+        }
+        toast('Unit deleted', 'success');
+        location.hash = '#/production';
+    } catch (e) {
+        toast('Failed: ' + e.message, 'error');
+    }
 }
 
 function onProductionSearch() {

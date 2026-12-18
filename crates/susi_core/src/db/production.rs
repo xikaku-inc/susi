@@ -126,6 +126,16 @@ impl LicenseDb {
             .map_err(|e| LicenseError::Other(format!("DB lookup production unit: {}", e)))
     }
 
+    /// Remove a unit and its whole history. Returns false when it is unknown.
+    pub fn delete_production_unit(&self, uid: &str) -> Result<bool, LicenseError> {
+        let err = |e: rusqlite::Error| LicenseError::Other(format!("DB delete production unit: {}", e));
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        tx.execute("DELETE FROM production_events WHERE uid = ?1", params![uid]).map_err(err)?;
+        let n = tx.execute("DELETE FROM production_units WHERE uid = ?1", params![uid]).map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(n > 0)
+    }
+
     /// The full history of one unit, oldest first.
     pub fn list_production_events(&self, uid: &str) -> Result<Vec<ProductionEventRow>, LicenseError> {
         let mut stmt = self
@@ -257,5 +267,13 @@ mod tests {
         assert_eq!(counts, [(day.as_str(), "calibrate", 1, 0, 0), (day.as_str(), "program", 0, 1, 1)]);
         // 00:10-00:20 UTC is still the previous day ten hours to the west.
         assert!(db.production_daily_counts(30, -600).unwrap().iter().all(|d| d.day.as_str() < day.as_str()));
+
+        assert!(db.delete_production_unit("U1").unwrap());
+        assert!(!db.delete_production_unit("U1").unwrap(), "an unknown unit is reported");
+        assert!(db.get_production_unit("U1").unwrap().is_none());
+        assert!(db.list_production_events("U1").unwrap().is_empty());
+        let daily = db.production_daily_counts(30, 0).unwrap();
+        assert_eq!(daily.len(), 1, "events without a UID stay");
+        assert_eq!((daily[0].step.as_str(), daily[0].refused), ("program", 1));
     }
 }

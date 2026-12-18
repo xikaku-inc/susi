@@ -182,3 +182,23 @@ pub(crate) async fn handle_get_unit(
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "unit": unit, "events": events })))
 }
+
+/// Remove a unit together with its events.
+pub(crate) async fn handle_delete_unit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(uid): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let principal = validate_principal(&headers, &state)?;
+    require_admin_full(&state, &principal)?;
+    let deleted = state
+        .db
+        .lock()
+        .delete_production_unit(&uid)
+        .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    if !deleted {
+        return Err(error_response(StatusCode::NOT_FOUND, "Unit not found"));
+    }
+    audit(&state, &principal.username, "production.unit_delete", &uid, "");
+    Ok(StatusCode::NO_CONTENT)
+}
