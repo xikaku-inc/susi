@@ -2,18 +2,30 @@
 
 use crate::*;
 
+fn check_access_flags(download_public: bool, restricted: bool) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if download_public && restricted {
+        return Err(error_response(StatusCode::BAD_REQUEST, "A restricted product cannot be public"));
+    }
+    Ok(())
+}
+
 /// Public list of products so doc clients can populate a product picker.
+/// Restricted products are listed for those who may download them.
 pub(crate) async fn handle_list_products(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let show_restricted = validate_principal(&headers, &state)
+        .is_ok_and(|p| production::require_production(&state, &p).is_ok());
     let db = state.db.lock();
     let rows = db
         .list_release_products()
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let products: Vec<_> = rows
         .into_iter()
-        .map(|(slug, name, description, ord, download_public)| {
-            serde_json::json!({ "slug": slug, "name": name, "description": description, "ord": ord, "download_public": download_public })
+        .filter(|row| show_restricted || !row.5)
+        .map(|(slug, name, description, ord, download_public, restricted)| {
+            serde_json::json!({ "slug": slug, "name": name, "description": description, "ord": ord, "download_public": download_public, "restricted": restricted })
         })
         .collect();
     Ok(Json(serde_json::json!({ "products": products })))
@@ -32,6 +44,7 @@ pub(crate) async fn handle_create_product(
     if req.name.trim().is_empty() {
         return Err(error_response(StatusCode::BAD_REQUEST, "Missing product name"));
     }
+    check_access_flags(req.download_public, req.restricted)?;
     let db = state.db.lock();
     if db
         .product_exists(slug)
@@ -39,7 +52,7 @@ pub(crate) async fn handle_create_product(
     {
         return Err(error_response(StatusCode::CONFLICT, "Product already exists"));
     }
-    db.upsert_release_product(slug, req.name.trim(), req.description.trim(), req.ord, req.download_public)
+    db.upsert_release_product(slug, req.name.trim(), req.description.trim(), req.ord, req.download_public, req.restricted)
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "status": "OK", "slug": slug })))
 }
@@ -61,7 +74,14 @@ pub(crate) async fn handle_update_product(
     {
         return Err(error_response(StatusCode::NOT_FOUND, "Product not found"));
     }
-    db.upsert_release_product(&product, req.name.trim(), req.description.trim(), req.ord, req.download_public)
+    let restricted = match req.restricted {
+        Some(r) => r,
+        None => db
+            .get_product_restricted(&product)
+            .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?,
+    };
+    check_access_flags(req.download_public, restricted)?;
+    db.upsert_release_product(&product, req.name.trim(), req.description.trim(), req.ord, req.download_public, restricted)
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "status": "OK", "slug": product })))
 }
@@ -108,7 +128,9 @@ pub(crate) async fn handle_get_releases(
     // the marketing site can render download buttons. Otherwise accept either a
     // license key or a bearer token.
     let is_public = { state.db.lock().get_product_download_public(product).unwrap_or(false) };
-    if !is_public && validate_license_key(&state, &headers).is_err() {
+    if product_restricted(&state, product)? {
+        production::require_production(&state, &validate_principal(&headers, &state)?)?;
+    } else if !is_public && validate_license_key(&state, &headers).is_err() {
         validate_principal(&headers, &state)?;
     }
 

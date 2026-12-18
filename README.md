@@ -998,8 +998,8 @@ Products are the catalog that releases and doc sets hang off. The default produc
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `GET` | `/api/v1/products` | None | Catalog with `download_public` flags |
-| `POST` | `/api/v1/products` | admin | Create (`slug`, `name`, `description`, `ord`, `download_public`) |
+| `GET` | `/api/v1/products` | None | Catalog with `download_public` flags; restricted products only for admins and the `production` role |
+| `POST` | `/api/v1/products` | admin | Create (`slug`, `name`, `description`, `ord`, `download_public`, `restricted`) |
 | `PUT` / `DELETE` | `/api/v1/products/{product}` | admin | Update (slug immutable) / delete (refused for the default product or while releases exist) |
 | `GET` | `/api/v1/updates/releases?product=` | License key, JWT, or public product | List releases + assets the caller can download |
 | `POST` | `/api/v1/updates/download-ticket` | License key or JWT | Mint a 60 s single-asset ticket for the download URL |
@@ -1010,7 +1010,7 @@ Products are the catalog that releases and doc sets hang off. The default produc
 | `POST` | `/api/v1/releases/{tag}/assets/{file}/replace` | admin | Replace one asset in place |
 | `DELETE` | `/api/v1/releases/{tag}/assets/{file}?product=` | admin | Delete one asset |
 
-Download authorization for non-public products: a license key only entitles its own product; a logged-in user needs to be a site admin, hold an assigned license for that product, or belong to a workspace whose `product` matches. Releases are global per product; per-customer builds belong in workspace files. Re-uploading an existing tag upserts, so a CI retry keeps the doc pages that were already attached to the release.
+Download authorization for non-public products: a license key only entitles its own product; a logged-in user needs to be a site admin, hold an assigned license for that product, or belong to a workspace whose `product` matches. A `restricted` product (unencrypted production firmware) is listed and served only to admins and the `production` role, whatever licenses exist. Releases are global per product; per-customer builds belong in workspace files. Re-uploading an existing tag upserts, so a CI retry keeps the doc pages that were already attached to the release.
 
 The `/download/{product}/{platform}` redirect picks by file extension (`.msi`/`.exe`, `.dmg`/`.pkg`, `.appimage`/`.deb`/`.rpm`), prefers the newest stable release, and falls back to the newest prerelease that shipped that platform - so a site can link to it once and never edit the link per release.
 

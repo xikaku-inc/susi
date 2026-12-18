@@ -31,7 +31,8 @@ pub const DEFAULT_PRODUCT: &str = "fusionhub";
 // `is_admin_role`.
 //
 // `production` also sits outside the tiers: a `user` who may additionally
-// upload production records, and nothing else. It cannot read them back.
+// upload production records and download restricted products, and nothing
+// else. It cannot read the records back.
 
 pub const ROLE_USER: &str = "user";
 pub const ROLE_ADMIN: &str = "admin";
@@ -1276,6 +1277,12 @@ impl LicenseDb {
                 params![DEFAULT_PRODUCT],
             );
         }
+
+        // Restricted products (unencrypted firmware) are limited to admins and
+        // the `production` role; a license never covers them.
+        let _ = self
+            .conn
+            .execute_batch("ALTER TABLE products ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0;");
 
         // Blog posts live in website_pages: kind 'post' plus a publish date
         // (YYYY-MM-DD). Regular pages keep kind 'page' and an empty date.
