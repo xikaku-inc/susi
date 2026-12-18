@@ -2424,6 +2424,19 @@ a.feature-tag:hover { color: var(--accent); border-color: var(--accent); }
 </div>
 
 <!-- Export Modal -->
+<div id="productionRecordModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeProductionRecord()">
+    <div class="modal" style="max-width:760px;">
+        <h2 id="productionRecordTitle"></h2>
+        <div class="modal-body">
+            <table style="width:100%;"><tbody id="productionRecordBody"></tbody></table>
+        </div>
+        <div class="form-actions">
+            <button class="secondary" onclick="closeProductionRecord()">Close</button>
+            <button class="primary" onclick="downloadProductionRecord()">Download JSON</button>
+        </div>
+    </div>
+</div>
+
 <div id="exportModal" class="modal-overlay" onclick="if(event.target===this&&_overlayMouseDownOnSelf)closeExportModal()">
     <div class="modal">
         <h2>Export License</h2>
@@ -7830,6 +7843,57 @@ async function loadAudit(more) {
 // #/production lists units, #/production/{uid} shows one unit's history.
 const PRODUCTION_BADGE = { PASS: 'active', FAIL: 'revoked', REFUSED: 'expired' };
 let productionSearchTimer = null;
+let productionEvents = [];
+let productionRecord = null;
+
+// Flatten a record into [path, html] rows. Lists of objects (segment tables)
+// are only counted; the download carries them.
+function productionRecordRows(value, path, rows) {
+    const num = v => Number.isInteger(v) ? String(v) : String(+v.toPrecision(7));
+    const text = v => typeof v === 'number' ? num(v) : escHtml(String(v));
+    const scalars = a => a.every(v => v === null || typeof v !== 'object');
+    if (value === null || value === undefined || value === '') return rows;
+    if (Array.isArray(value)) {
+        if (!value.length) return rows;
+        const matrix = value.every(v => Array.isArray(v) && scalars(v));
+        const html = matrix ? value.map(r => r.map(text).join(', ')).join('<br>')
+            : scalars(value) ? value.map(text).join(', ')
+            : value.length + ' entries';
+        rows.push([path, html, matrix || typeof value[0] === 'number']);
+    } else if (typeof value === 'object') {
+        for (const [k, v] of Object.entries(value)) productionRecordRows(v, path ? path + '.' + k : k, rows);
+    } else {
+        rows.push([path, text(value), typeof value === 'number']);
+    }
+    return rows;
+}
+
+function openProductionRecord(index) {
+    const e = productionRecord = productionEvents[index];
+    document.getElementById('productionRecordTitle').textContent = e.step + ' - ' + formatDateTime(e.occurred_at);
+    const head = [
+        ['Result', productionBadge(e.result)], ['Station', escHtml(e.station)], ['Operator', escHtml(e.operator)],
+        ['Uploaded by', escHtml(e.uploaded_by)], ['Received', escHtml(formatDateTime(e.received_at))],
+        ['Firmware SHA-256', escHtml(e.firmware_sha256), true], ['Record', escHtml(e.record_id), true],
+    ].filter(r => r[1]);
+    document.getElementById('productionRecordBody').innerHTML = head.concat(productionRecordRows(e.record, '', [])).map(r =>
+        '<tr><td style="color:var(--text2);width:270px;vertical-align:top;word-break:break-all;">' + escHtml(r[0]) + '</td>'
+        + '<td style="word-break:break-all;' + (r[2] ? 'font-family:monospace;' : '') + '">' + r[1] + '</td></tr>'
+    ).join('');
+    document.getElementById('productionRecordModal').classList.add('visible');
+}
+
+function closeProductionRecord() {
+    document.getElementById('productionRecordModal').classList.remove('visible');
+}
+
+function downloadProductionRecord() {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(productionRecord, null, 2)], { type: 'application/json' }));
+    a.download = productionRecord.record_id + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
 
 function productionBadge(result) {
     return '<span class="badge ' + (PRODUCTION_BADGE[result] || '') + '">' + escHtml(result) + '</span>';
@@ -7855,8 +7919,9 @@ async function loadProduction() {
             const data = await resp.json();
             document.getElementById('productionUnitTitle').textContent =
                 [data.unit.serial || data.unit.uid, data.unit.model].filter(Boolean).join(' - ');
-            document.getElementById('productionEventsBody').innerHTML = data.events.map(e =>
-                '<tr>'
+            productionEvents = data.events;
+            document.getElementById('productionEventsBody').innerHTML = data.events.map((e, i) =>
+                '<tr style="cursor:pointer;" onclick="openProductionRecord(' + i + ')">'
                 + '<td style="white-space:nowrap;color:var(--text2);">' + escHtml(formatDateTime(e.occurred_at)) + '</td>'
                 + '<td>' + escHtml(e.step) + '</td>'
                 + '<td>' + productionBadge(e.result) + '</td>'
