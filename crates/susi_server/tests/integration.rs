@@ -1968,6 +1968,45 @@ fn test_release_download_product_entitlement() {
 
     // Admins are entitled to every product.
     assert_eq!(mint(None, Some(&admin), Some("otherprod")), 200);
+
+    // Listing a product's releases runs the same gate as downloading them.
+    let list = |key: Option<&str>, jwt: Option<&str>| {
+        let mut req = client.get(format!("{}/updates/releases?product=otherprod", server.api_url));
+        if let Some(key) = key {
+            req = req.header("X-License-Key", key);
+        }
+        if let Some(t) = jwt {
+            req = req.bearer_auth(t);
+        }
+        req.send().expect("list releases").status().as_u16()
+    };
+    assert_eq!(list(None, None), 401);
+    assert_eq!(list(Some(&license_key), None), 403);
+    assert_eq!(list(None, Some(&user_jwt)), 403);
+    assert_eq!(list(None, Some(&admin)), 200);
+
+    // Membership in a workspace scoped to the product opens the gate.
+    let ws_id = client
+        .post(format!("{}/workspaces", server.api_url))
+        .bearer_auth(&admin)
+        .json(&json!({"name": "Staff", "product": "otherprod", "description": ""}))
+        .send()
+        .expect("create workspace")
+        .json::<Value>()
+        .expect("json")["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+    client
+        .post(format!("{}/workspaces/{}/members", server.api_url, ws_id))
+        .bearer_auth(&admin)
+        .json(&json!({"username": "plainuser"}))
+        .send()
+        .expect("add member")
+        .error_for_status()
+        .expect("add member ok");
+    assert_eq!(list(None, Some(&user_jwt)), 200);
+    assert_eq!(mint(None, Some(&user_jwt), Some("otherprod")), 200);
 }
 
 /// A publicly-downloadable product (FusionHub by default) serves its global

@@ -125,14 +125,10 @@ pub(crate) async fn handle_get_releases(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let product = pq.slug();
     // A publicly-downloadable product lists its global releases anonymously so
-    // the marketing site can render download buttons. Otherwise accept either a
-    // license key or a bearer token.
-    let is_public = { state.db.lock().get_product_download_public(product).unwrap_or(false) };
-    if product_restricted(&state, product)? {
-        production::require_production(&state, &validate_principal(&headers, &state)?)?;
-    } else if !is_public && validate_license_key(&state, &headers).is_err() {
-        validate_principal(&headers, &state)?;
-    }
+    // the marketing site can render download buttons. Otherwise the caller
+    // needs the same entitlement as for downloading.
+    docs::safe_product(product)?;
+    authorize_release_download(&state, &headers, product, "")?;
 
     let (rows, mut assets_by_id) = {
         let db = state.db.lock();
